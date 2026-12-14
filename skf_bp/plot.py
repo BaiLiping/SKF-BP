@@ -17,11 +17,13 @@ GRID = "#dce6eb"
 BLUE = "#14629f"
 ORANGE = "#bc481b"
 TEAL = "#00796b"
+PURPLE = "#8051AD"
 FACECOLOR = "#ffffff"
 METHODS = {
     "bp-ekf": ("BP-EKF", INK),
     "bp-skf3": ("BP-SKF · 3", TEAL),
     "bp-skf4": ("BP-SKF · 4", ORANGE),
+    "bp-pf": ("BP-PF", PURPLE),
 }
 
 
@@ -42,6 +44,8 @@ def axes_style(ax):
 def comparison(rows, path):
     speeds = sorted({r["speed"] for r in rows}, reverse=True)
     data = {(r["speed"], r["filter"]): r for r in rows}
+    methods = [key for key in METHODS if (speeds[0], key) in data]
+    stride = len(methods) + 1
     n = rows[0]["trials"]
     walking = rows[0]["scenario"] == "parallel"
     metric = "walking" if walking else "crossing"
@@ -58,7 +62,7 @@ def comparison(rows, path):
     b = fig.add_axes((0.59, 0.23, 0.31, 0.46))
     for ax in [a, b]:
         axes_style(ax)
-        ax.set_ylim(-0.6, len(speeds) * 4 - 1.4)
+        ax.set_ylim(-0.6, len(speeds) * stride - 1.4)
         ax.invert_yaxis()
     b.set_yticks([])
     b.set_xlim(0, n)
@@ -67,9 +71,10 @@ def comparison(rows, path):
     ticks, labels = [], []
     colors = ["#9ecfc4", ORANGE, "#64549a", "#dadee2"]
     for i, speed in enumerate(speeds):
-        for j, (key, (name, color)) in enumerate(METHODS.items()):
+        for j, key in enumerate(methods):
+            name, color = METHODS[key]
             row = data[speed, key]
-            y = 4 * i + j
+            y = stride * i + j
             ticks.append(y)
             labels.append(name)
             if j:
@@ -118,7 +123,7 @@ def comparison(rows, path):
             )
         a.text(
             -0.31,
-            i * 4 - 0.67,
+            i * stride - 0.67,
             f"{speed:.2f} and {speed + row['speed_difference']:.2f} m/s"
             if walking
             else f"{speed:g} m/s per target",
@@ -344,9 +349,11 @@ def walk_profile(curves, path):
         color=BLUE,
         label="True gap",
     )
-    for (name, (label, c)), marker in zip(METHODS.items(), ["o", "s", "^"], strict=True):
+    for (name, (label, c)), marker in zip(METHODS.items(), ["o", "s", "^", "D"], strict=True):
         # Weight by the number of matched pairs, including for different base speeds.
         series = [r for r in curves if r["filter"] == name]
+        if not series:
+            continue
         x, y = [], []
         for start in range(WARMUP, end + 1, 8):
             group = [r for r in series if start <= r["scan"] < start + 8 and r["paired_scans"]]
@@ -361,7 +368,7 @@ def walk_profile(curves, path):
             )
         b.plot(x, y, marker=marker, ms=5, color=c, lw=1.65, label=label)
     b.legend(
-        ncols=4,
+        ncols=5,
         frameon=False,
         loc="lower center",
         bbox_to_anchor=(0.5, 1.0),
@@ -373,7 +380,7 @@ def walk_profile(curves, path):
     fig.text(
         0.055,
         0.045,
-        "Eight-scan averages from scan 5 onward use only frames with two matches. The three estimated curves can overlap.",
+        "Eight-scan averages from scan 5 onward use only frames with two matches. The estimated curves can overlap.",
         color=MUTED,
         size=10,
     )
@@ -381,46 +388,67 @@ def walk_profile(curves, path):
 
 
 def localization_plot(rows, stats, path):
-    """Two scales keep the startup transient from obscuring later frame differences."""
+    """The original BP-EKF versus single-order SKF comparison."""
     name = stats["filter"]
-    order, color = name[-1], METHODS[name][1]
+    series = [
+        ("BP-EKF", "ekf_rmse_m", BLUE, "-", "o"),
+        (f"BP-SKF order {name[-1]}", "skf_rmse_m", METHODS[name][1], "--", "o"),
+    ]
+    _plot_errors(rows, stats["trials"], series, "both", path)
+
+
+def common_plot(rows, trials, particles, path):
+    """Highlight the particle versus order-4 difference on identical matched positions."""
+    series = [
+        ("BP-EKF", "bp-ekf_rmse_m", BLUE, "-", "o"),
+        ("BP-SKF order 4", "bp-skf4_rmse_m", ORANGE, "--", "o"),
+        (f"BP-PF ({particles:,})", "bp-pf_rmse_m", PURPLE, "-", "^"),
+    ]
+    _plot_errors(rows, trials, series, "all", path)
+
+
+def _plot_errors(rows, trials, series, coverage, path):
+    """Plot all requested curves and subtract the last two in millimetres."""
     fig = Figure(figsize=(13, 7.3), facecolor=FACECOLOR)
     fig.text(0.064, 0.918, "Localization error by frame", fontsize=21, weight="bold", color=INK)
     fig.text(
         0.064,
         0.862,
-        f"{stats['trials']} paired walks   /   Only walker positions matched by both trackers   /   Lower RMSE is better",
+        f"{trials} paired walks   /   Only walker positions matched by {coverage} trackers   /   Lower RMSE is better",
         fontsize=11.2,
         color=MUTED,
     )
     fig.legend(
         handles=[
-            Line2D([], [], color=BLUE, linewidth=2, marker="o", ms=5, label="BP-EKF"),
             Line2D(
                 [],
                 [],
-                color=color,
+                color=c,
                 linewidth=2,
-                linestyle="--",
-                marker="o",
-                mfc="white",
+                ls=ls,
+                marker=marker,
                 ms=5,
-                label=f"BP-SKF order {order}",
-            ),
+                label=name,
+                mfc="white" if ls == "--" else c,
+            )
+            for name, _, c, ls, marker in series
         ],
-        ncols=2,
+        ncols=len(series),
         loc="center right",
         bbox_to_anchor=(0.964, 0.935),
-        fontsize=12,
+        fontsize=11.5,
         frameon=False,
+        columnspacing=1.6,
     )
     time = np.array([r["frame"] for r in rows])
-    ekf = np.array([r["ekf_rmse_m"] for r in rows], float)
-    skf = np.array([r["skf_rmse_m"] for r in rows], float)
-    delta = (skf - ekf) * 1000
+    values = np.array([[r[field] for r in rows] for _, field, *_ in series], float)
+    delta = (values[-1] - values[-2]) * 1000
+    base, _, first_color, _, _ = series[-2]
+    other, _, second_color, _, _ = series[-1]
+    other = other.split(" ")[0]
     for start, end, left, width, title in [
         (0, 9, 0.087, 0.208, "First 10 frames"),
-        (10, time[-1], 0.377, 0.58, "From frame 10  ·  expanded vertical scales"),
+        (10, time[-1], 0.377, 0.58, "From frame 10  ·  separate vertical scales"),
     ]:
         mask = (time >= start) & (time <= end)
         ax = fig.add_axes((left, 0.473, width, 0.274))
@@ -442,30 +470,37 @@ def localization_plot(rows, stats, path):
             diff.xaxis.set_major_locator(MaxNLocator(nbins=10, integer=True))
         ax.tick_params(labelbottom=False)
         size = 5 if start == 0 else 3.3
-        ax.plot(time[mask], ekf[mask], color=BLUE, marker="o", lw=1.9, ms=size)
-        ax.plot(
-            time[mask],
-            skf[mask],
-            color=color,
-            ls="--",
-            marker="o",
-            mfc="white",
-            lw=1.4,
-            ms=size,
-        )
+        for y, (_, _, c, ls, marker) in zip(values, series, strict=True):
+            ax.plot(
+                time[mask],
+                y[mask],
+                color=c,
+                marker=marker,
+                mfc="white" if ls == "--" else c,
+                ls=ls,
+                lw=1.45 if c != BLUE else 1.9,
+                ms=size,
+            )
         ax.margins(y=0.16)
         diff.axhline(0, color=INK, lw=0.95)
         diff.bar(
-            time[mask], delta[mask], width=0.72, color=np.where(delta[mask] > 0, BLUE, color)
+            time[mask],
+            delta[mask],
+            width=0.72,
+            color=np.where(delta[mask] > 0, first_color, second_color),
         )
         diff.margins(y=0.17)
-        if not np.any(np.isfinite(ekf[mask])):
+        if not np.any(np.isfinite(values[0, mask])):
             ax.text(
                 0.5, 0.5, "No shared matches", transform=ax.transAxes, ha="center", color=MUTED
             )
-    fig.text(0.087, 0.404, "BP-SKF minus BP-EKF", size=11, weight="bold", color=INK)
-    fig.text(0.377, 0.404, "Above zero favors BP-EKF", size=10.8, color=BLUE, weight="bold")
-    fig.text(0.648, 0.404, "Below zero favors BP-SKF", size=10.8, color=color, weight="bold")
+    fig.text(0.087, 0.404, f"{other} minus {base}", size=11, weight="bold", color=INK)
+    fig.text(
+        0.377, 0.404, f"Above zero favors {base}", size=10.8, color=first_color, weight="bold"
+    )
+    fig.text(
+        0.648, 0.404, f"Below zero favors {other}", size=10.8, color=second_color, weight="bold"
+    )
     fig.text(0.52, 0.118, "Frame (1 second per frame)", size=10.8, ha="center", color=MUTED)
     fig.text(
         0.064,

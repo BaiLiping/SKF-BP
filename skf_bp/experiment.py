@@ -15,11 +15,14 @@ import numpy as np
 from bayesian_filter.metrics import calculate_gospa
 
 from ._bp.filters.bp_ekf import BPEKF
+from ._bp.filters.bp_pf import BPPF
 from ._bp.model import Model
 from .scenario import SPACING, SPEED_DIFFERENCE, WALK_SPEED, parallel, passing, walk_geometry
 from .tracker import BPSKF
 
-FILTERS = ("bp-ekf", "bp-skf2", "bp-skf3", "bp-skf4")
+SKF_FILTERS = ("bp-skf2", "bp-skf3", "bp-skf4")
+FILTERS = ("bp-ekf", *SKF_FILTERS, "bp-pf")
+DEFAULT_PARTICLES = 1024
 HALF_WINDOW = 5
 WARMUP = 5
 
@@ -59,10 +62,15 @@ def identity(rows, scenario="parallel"):
     return "changed"
 
 
-def run_filter(name, frames, *, scenario="parallel"):
+def run_filter(name, frames, *, scenario="parallel", seed=0, particles=DEFAULT_PARTICLES):
     if name not in FILTERS:
         raise ValueError(f"Unknown tracker {name}")
-    tracker = BPEKF() if name == "bp-ekf" else BPSKF(order=int(name[-1]))
+    if name == "bp-pf":
+        tracker = BPPF(num_particles=particles, seed=seed)
+    elif name == "bp-ekf":
+        tracker = BPEKF()
+    else:
+        tracker = BPSKF(order=int(name[-1]))
     rows = []
     elapsed = 0.0
     last_invalid = 0
@@ -128,7 +136,14 @@ def run_filter(name, frames, *, scenario="parallel"):
     return stats | (asdict(tracker.diagnostics) if isinstance(tracker, BPSKF) else {}), rows
 
 
-def run_trial(task, *, scenario="parallel", speed_difference=SPEED_DIFFERENCE, spacing=SPACING):
+def run_trial(
+    task,
+    *,
+    scenario="parallel",
+    speed_difference=SPEED_DIFFERENCE,
+    spacing=SPACING,
+    particles=DEFAULT_PARTICLES,
+):
     seed, speed, scans = task
     metadata = dict(scenario=scenario, seed=seed, speed=speed)
     if scenario == "parallel":
@@ -142,8 +157,12 @@ def run_trial(task, *, scenario="parallel", speed_difference=SPEED_DIFFERENCE, s
         raise ValueError(f"Unknown scenario {scenario}")
     trials, full = [], []
     for name in FILTERS:
-        case = dict(**metadata, filter=name)
-        stats, rows = run_filter(name, frames, scenario=scenario)
+        case = dict(
+            **metadata, filter=name, num_particles=particles if name == "bp-pf" else None
+        )
+        stats, rows = run_filter(
+            name, frames, scenario=scenario, seed=seed, particles=particles
+        )
         trials.append(case | stats)
         full.extend(case | r for r in rows)
     return trials, full
@@ -157,10 +176,15 @@ def run_batch(
     scenario="parallel",
     speed_difference=SPEED_DIFFERENCE,
     spacing=SPACING,
+    particles=DEFAULT_PARTICLES,
 ):
     """Store all scores, including difficult seeds. Abort on unhandled errors."""
     run = partial(
-        run_trial, scenario=scenario, speed_difference=speed_difference, spacing=spacing
+        run_trial,
+        scenario=scenario,
+        speed_difference=speed_difference,
+        spacing=spacing,
+        particles=particles,
     )
     output.mkdir(exist_ok=True, parents=True)
     with (
@@ -171,7 +195,8 @@ def run_batch(
     ):
         for i, (summary, data) in enumerate(pool.map(run, tasks), 1):
             if i == 1:
-                a = csv.DictWriter(trials, fieldnames=summary[-1].keys(), lineterminator="\n")
+                fields = dict.fromkeys(field for row in summary for field in row)
+                a = csv.DictWriter(trials, fieldnames=fields, lineterminator="\n")
                 b = csv.DictWriter(scans, fieldnames=data[0].keys())
                 a.writeheader()
                 b.writeheader()
@@ -185,6 +210,12 @@ def run_batch(
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trials", type=int, default=100)
+    parser.add_argument(
+        "--particles",
+        type=int,
+        default=DEFAULT_PARTICLES,
+        help="BP-PF particles per track (default 1024)",
+    )
     parser.add_argument("--seed", type=int, default=100)
     parser.add_argument("--scenario", choices=["parallel", "passing"], default="parallel")
     parser.add_argument(
@@ -204,6 +235,8 @@ def main():
     parser.add_argument("--scans", type=int, default=101)
     parser.add_argument("--output", type=Path, default=Path("results"))
     args = parser.parse_args()
+    if args.particles < 2:
+        parser.error("--particles must be at least 2")
     args.speed = args.speed or ([WALK_SPEED] if args.scenario == "parallel" else [1.0, 0.4])
     if (
         args.trials < 1
@@ -233,6 +266,7 @@ def main():
         scenario=args.scenario,
         speed_difference=args.speed_difference,
         spacing=args.spacing,
+        particles=args.particles,
     )
 
 

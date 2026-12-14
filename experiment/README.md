@@ -42,8 +42,24 @@ retains a Gaussian summary of the assignment mixture. BP-SKF uses the
 Score Kalman filter to predict and update each possible assignment, then
 recombines the conditional moments, including the missed-detection branch.
 Orders 3 and 4 retain mixed central moments through degrees 4 and 6.
-All trackers use the Gaussian innovation density to score association edges.
-Each mixture component is recentered on the common mean before its moments are weighted. See the [state update](../skf_bp/tracker.py).
+BP-EKF and BP-SKF use Gaussian innovation densities to score association
+edges. Each SKF mixture component is recentered on the common mean before
+its moments are weighted. See the [state update](../skf_bp/tracker.py).
+
+[BP-PF](../skf_bp/_bp/filters/bp_pf.py) uses 1,024 particles per track.
+This is the default in [BP_Filters 9a58d9d](https://github.com/BaiLiping/BP_Filters/blob/9a58d9dec143a4dabb202907fe31ba9e06210f7e/bp_filters/filters/bp_pf.py).
+It uses the same Gaussian gate, then averages each detection's likelihood
+over predicted particles. After the BP solve it combines the particle
+weights for each measurement and the missed detection, reports weighted
+moments and resamples systematically. The comparison therefore includes
+a difference in association likelihoods as well as state representation.
+
+Each trial uses its seed for BP-PF’s private random generator. The simulator
+uses separate spawned streams. Increasing `--particles` changes the tracker
+draws without changing the detections. One particle realization per seed
+means the confidence intervals include Monte Carlo variation at this
+particle count. The particle results matched the upstream Python tracker
+exactly on 303 scans and 591 reported states for seeds 100, 111 and 188.
 
 The order-2 control matches BP-EKF on this Cartesian model. Their largest
 absolute per-scan GOSPA difference was 4.08 × 10⁻¹² m across 10,100 paired
@@ -51,11 +67,11 @@ scans. No BP solve reached its iteration limit.
 
 ## Localization error per frame
 
-![Per-frame position RMSE and signed differences for the two parallel walkers](localization-bp-skf4.png)
+![Per-frame position RMSE and BP-PF minus BP-SKF order 4](localization-common.png)
 
 We use the existing GOSPA assignments. A sample is a particular **seed,
-frame and true walker**. For each BP-EKF and BP-SKF pair, we include a sample
-only if both trackers have a match for that walker under the 10 m cutoff.
+frame and true walker**. The main comparison includes a sample only if all
+five configurations matched that walker under the 10 m cutoff.
 The other walker can be unmatched. Track IDs may differ because this metric
 compares locations. Identity continuity is evaluated separately.
 
@@ -70,8 +86,29 @@ Frame 0 has no matches and hence no RMSE. The plots show each frame
 without smoothing. For the walking summary we pool squared distances over
 frames 5–100 and take the square root once. Resampling paired seeds 10,000
 times with replacement preserves both walkers and the temporal dependence
-within each trial. Each resample recomputes both pooled RMSEs before
-subtracting BP-EKF from BP-SKF.
+within each trial. Each resample recomputes the pooled RMSEs before taking
+their difference. Positive differences in the table mean BP-PF had more
+localization error than the named method.
+
+| Method | Along path (m) | Across path (m) | 2D RMSE (m) | BP-PF minus method (mm), 95% interval |
+| --- | ---: | ---: | ---: | ---: |
+| BP-EKF | 0.6231 | 0.6086 | 0.8710 | +5.92 [−0.25, +11.79] |
+| BP-SKF 2 | 0.6231 | 0.6086 | 0.8710 | +5.92 [−0.25, +11.79] |
+| BP-SKF 3 | 0.6220 | 0.6097 | 0.8710 | +5.92 [−0.38, +11.92] |
+| BP-SKF 4 | 0.6238 | 0.6102 | 0.8726 | +4.32 [−2.14, +10.36] |
+| BP-PF | 0.6270 | 0.6131 | 0.8769 | reference |
+
+All five rows use 19,048 of the 19,200 possible walker positions on frames
+5–100. The missing 152 positions are excluded for every method to avoid
+comparing different subsets. GOSPA below includes unmatched walkers and
+extra reports. The intervals for localization differences all include zero.
+
+[Common frame values](localization_common.csv) · [Common estimates and intervals](localization_common_summary.csv)
+
+### Two-filter checks
+
+For continuity, the following comparisons use the set shared by each pair
+alone. Here the difference is BP-SKF minus BP-EKF.
 
 | SKF order | Shared positions out of 19,200 | BP-EKF RMSE (m) | BP-SKF RMSE (m) | Difference (mm), paired 95% interval |
 | --- | ---: | ---: | ---: | ---: |
@@ -83,9 +120,9 @@ The BP-EKF column varies slightly because the common sample changes with
 each comparison. The `matched_rmse` field in `summary.csv` instead uses each
 filter's own matches over all 101 frames. Missing and false reports have
 their own GOSPA penalties. Over frames 5–100, BP-EKF had 122 misses and
-148 extra reports, versus 108 and 122 for order 4.
+148 extra reports, order 4 had 108 and 122, and BP-PF had 95 and 132.
 
-[Per-frame values and match counts](localization.csv) · [Pooled and directional RMSE](localization_summary.csv) · [Order-3 figure](localization-bp-skf3.png)
+[Per-frame values and match counts](localization.csv) · [Pooled and directional RMSE](localization_summary.csv) · [Order-3 figure](localization-bp-skf3.png) · [Order-4 figure](localization-bp-skf4.png)
 
 ## Tracking error
 
@@ -97,18 +134,24 @@ track. Lower values are better.
 
 | Filter | Full run (m) | Walk (m) | Paired walk difference from BP-EKF (mm), 95% interval | CPU ms/scan |
 | --- | ---: | ---: | ---: | ---: |
-| BP-EKF | 1.4835 | 1.3229 | reference | 1.87 |
-| BP-SKF 2 | 1.4835 | 1.3229 | 0.00 [0.00, 0.00] | 3.10 |
-| BP-SKF 3 | 1.4859 | 1.3251 | +2.23 [−12.31, +16.98] | 18.25 |
-| BP-SKF 4 | 1.4621 | 1.2979 | −24.99 [−63.70, +2.12] | 94.91 |
+| BP-EKF | 1.4835 | 1.3229 | reference | 1.91 |
+| BP-SKF 2 | 1.4835 | 1.3229 | 0.00 [0.00, 0.00] | 3.17 |
+| BP-SKF 3 | 1.4859 | 1.3251 | +2.23 [−12.31, +16.98] | 18.60 |
+| BP-SKF 4 | 1.4621 | 1.2979 | −24.99 [−63.70, +2.12] | 96.82 |
+| BP-PF | 1.4681 | 1.3051 | −17.74 [−59.68, +13.63] | 4.66 |
 
 The report takes within-seed differences first and resamples paired seeds
 10,000 times for percentile intervals. Each resample keeps all scans of a
 trial together. CPU time measures the tracker step alone on an arm64 Mac.
 The SKF corrects individual hypotheses, while BP-EKF can share a gain.
-The timings reflect these implementations.
+The timings reflect these implementations with six worker processes.
+Order 4 used about 21 times as much CPU time per frame as BP-PF.
+The paired walking GOSPA difference between BP-PF and order 4 was
++7.24 mm, with a 95% interval from −11.34 to +28.23 mm. The columns
+prefixed `walking_pf_minus_method` in [summary.csv](summary.csv)
+give those differences in metres.
 
-Order 4 scored lower on 61 of 100 walks. Its median paired difference was
+Order 4 scored lower than BP-EKF on 61 of 100 walks. Its median paired difference was
 −2.13 mm. A few trials heavily affected the average. For example, on seed
 167, the difference was −1.54 m, and the full-run false-track count fell
 from 18 to zero. The interval for the mean includes zero.
@@ -126,6 +169,7 @@ scans 5–100 and report coverage to show how many scans contribute.
 | BP-SKF 2 | 9,480 | 1.508 | 1.990 | 0.687 |
 | BP-SKF 3 | 9,477 | 1.508 | 1.990 | 0.689 |
 | BP-SKF 4 | 9,494 | 1.507 | 1.995 | 0.687 |
+| BP-PF | 9,507 | 1.507 | 2.006 | 0.699 |
 
 We compare the
 ordered pair of track IDs assigned to A and B on scans 5–14 with the pair
@@ -138,6 +182,7 @@ on at least six scans with both walkers matched.
 | BP-SKF 2 | 42 | 45 | 0 | 13 |
 | BP-SKF 3 | 39 | 50 | 0 | 11 |
 | BP-SKF 4 | 48 | 47 | 0 | 5 |
+| BP-PF | 47 | 46 | 0 | 7 |
 
 A reversal means the dominant early and late assignments were opposite.
 The two walkers stay close relative to the observation noise, so even the
@@ -145,7 +190,7 @@ early match can be ambiguous. This metric can miss temporary changes and
 cannot prove that a particular physical identity was tracked correctly
 throughout.
 
-## Numerical safeguards
+## SKF numerical safeguards
 
 A valid posterior requires a positive semidefinite covariance and a consistent
 moment matrix. The [tracker](../skf_bp/tracker.py) checks for a positive
@@ -165,11 +210,14 @@ retry. The results describe guarded filters.
 [Reproduction commands](../README.md#reproduce-the-comparison) use Python 3.11.17,
 NumPy 2.4.6, SciPy 1.17.1 and Matplotlib 3.11.2 for the saved run.
 
-- [Trials](trials.csv) contains 400 rows, one per seed and method. The speed
+- [Trials](trials.csv) contains 500 rows, one per seed and method. The speed
   column is A’s speed. B’s speed is `speed + speed_difference`.
-- [Scan scores](scans.csv.gz) contains 40,400 rows with truth, matches and
+- [Scan scores](scans.csv.gz) contains 50,500 rows with truth, matches and
   scores. Missing IDs use 0. Missing estimates and gaps use NaN.
-- [Per-frame localization](localization.csv) has one row per SKF order and frame.
+- [Common localization](localization_common.csv) gives a per-frame comparison
+  on the same walker matches. [Shared summary](localization_common_summary.csv)
+  gives pooled errors, component errors and paired intervals against BP-PF.
+- [Pairwise localization](localization.csv) has one row per SKF order and frame.
   [Paired RMSE](localization_summary.csv) includes axis-specific errors and intervals.
 - [Summary](summary.csv) contains the paired intervals and numerical checks.
   [Profile](profile.csv) gives per-scan means, matched-pair coverage and retries.

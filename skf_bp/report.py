@@ -8,8 +8,8 @@ from pathlib import Path
 
 import numpy as np
 
-from .experiment import FILTERS, HALF_WINDOW, WARMUP
-from .localization import localization
+from .experiment import FILTERS, HALF_WINDOW, SKF_FILTERS, WARMUP
+from .localization import localization, shared_localization
 
 LABELS = ("kept", "swapped", "changed", "unresolved")
 
@@ -65,13 +65,28 @@ def summarize(blocks):
         rng = np.random.default_rng(20261214)
         indices = rng.integers(len(seeds), size=(10000, len(seeds)))
         baseline = [blocks[speed, "bp-ekf"][seed] for seed in seeds]
-        for name in FILTERS:
+        # Archived trials predate the particle backend and its count column.
+        has_pf = "num_particles" in baseline[0]
+        names = FILTERS if has_pf else ("bp-ekf", *SKF_FILTERS)
+        for name in names:
             if sorted(blocks[speed, name]) != seeds:
                 raise ValueError(f"Incomplete pairs for {speed} m/s, {name}")
+        if has_pf:
+            pf = [blocks[speed, "bp-pf"][seed] for seed in seeds]
+            budgets = {int(r["num_particles"]) for r in pf}
+            if len(budgets) != 1 or min(budgets) < 2:
+                raise ValueError("Inconsistent particle counts")
+            pf_scores = (
+                np.array([float(r["walking"]) for r in pf]) if "walking" in pf[0] else None
+            )
+        for name in names:
             data = [blocks[speed, name][s] for s in seeds]
             info = scenario_info(data[0])
             walking = info["scenario"] == "parallel"
             row = dict(**info, speed=speed, filter=name, trials=len(seeds))
+
+            if has_pf:
+                row["num_particles"] = data[0]["num_particles"] or None
 
             def total(key, data=data):
                 return sum(float(r[key] or 0) for r in data)
@@ -96,6 +111,13 @@ def summarize(blocks):
                 if walking and key == "walking":
                     row["walking_median_delta"] = float(np.median(diff))
                     row["walking_wins"] = int(np.sum(diff < -1e-10))
+                    if has_pf:
+                        versus_pf = pf_scores - scores
+                        row["walking_pf_minus_method"] = versus_pf.mean()
+                        (
+                            row["walking_pf_minus_method_low"],
+                            row["walking_pf_minus_method_high"],
+                        ) = np.quantile(versus_pf[indices].mean(axis=1), [0.025, 0.975])
                 low, high = np.quantile(diff[indices].mean(axis=1), [0.025, 0.975])
                 row[key + "_low"] = low
                 row[key + "_high"] = high
@@ -148,6 +170,8 @@ def profiles(path, blocks):
             )
             if scenario_info(record) != info or seed not in blocks[speed, name]:
                 raise ValueError("Mismatched scan and trial files")
+            if record.get("num_particles") != blocks[speed, name][seed].get("num_particles"):
+                raise ValueError("Particle count differs between scan and trial")
             tag = (speed, name, seed, k)
             if tag in seen:
                 raise ValueError("Duplicate scan")
@@ -162,7 +186,13 @@ def profiles(path, blocks):
             base = reference[key]
             if name == "bp-skf2":
                 max_control_error = max(max_control_error, abs(score - base))
-            entry = (score, score - base, int(record["fallbacks"]))
+            entry = (
+                score,
+                score - base,
+                int(record["fallbacks"]),
+                int(record["misses"]),
+                int(record["false"]),
+            )
             if walking:
                 gap = float(record["separation"])
                 estimated = float(record["estimated_separation"])
@@ -179,7 +209,7 @@ def profiles(path, blocks):
     for (speed, name, k), values in sorted(curves.items()):
         if len(values) != len(blocks[speed, name]):
             raise ValueError("Incomplete scan results")
-        y, d, f, *gaps = np.array(values).T
+        y, d, f, misses, false, *gaps = np.array(values).T
         out.append(
             dict(
                 **info,
@@ -188,6 +218,8 @@ def profiles(path, blocks):
                 scan=k,
                 gospa=y.mean(),
                 delta=d.mean(),
+                misses=int(misses.sum()),
+                false=int(false.sum()),
                 fallbacks=int(f.sum()),
                 scans_with_fallback=int(np.count_nonzero(f)),
             )
@@ -218,10 +250,15 @@ def profiles(path, blocks):
             from_trials = np.mean([float(r[key]) for r in trials.values()])
             if not np.isclose(from_scans, from_trials, rtol=0, atol=1e-10):
                 raise ValueError(f"Inconsistent {key} summary")
-        if sum(r["fallbacks"] for r in by_time) != sum(
-            int(r["invalid"] or 0) for r in trials.values()
+        for scan_field, trial_field in (
+            ("fallbacks", "invalid"),
+            ("misses", "misses"),
+            ("false", "false"),
         ):
-            raise ValueError("Inconsistent fallback counts")
+            if sum(r[scan_field] for r in by_time) != sum(
+                int(r[trial_field] or 0) for r in trials.values()
+            ):
+                raise ValueError(f"Inconsistent {scan_field} counts")
     print(f"Largest single-scan absolute order-2 GOSPA difference {max_control_error:.3g} m")
     return out
 
@@ -234,9 +271,20 @@ def main():
     blocks = read_trials(args.folder / "trials.csv")
     summary = summarize(blocks)
     curves = profiles(args.folder / "scans.csv.gz", blocks)
+    walking = summary[0]["scenario"] == "parallel"
+    if walking:
+        for record in summary:
+            window = [
+                r
+                for r in curves
+                if r["speed"] == record["speed"]
+                and r["filter"] == record["filter"]
+                and r["scan"] >= WARMUP
+            ]
+            for field in ("misses", "false"):
+                record["walking_" + field] = sum(r[field] for r in window)
     write_table(args.folder / "summary.csv", summary)
     write_table(args.folder / "profile.csv", curves)
-    walking = summary[0]["scenario"] == "parallel"
     metric = "walking" if walking else "crossing"
     title = f"walk from scan {WARMUP}" if walking else f"pass ±{HALF_WINDOW} scans"
     print(
@@ -251,7 +299,19 @@ def main():
             f"{label:<13} {s['filter']:<9} {s['gospa']:8.4f} m   {s[metric]:8.4f} m    "
             f"{s[metric + '_delta']:+.4f} [{s[metric + '_low']:+.4f}, {s[metric + '_high']:+.4f}] m       {counts}"
         )
+    particles = {s["speed"]: int(s["num_particles"]) for s in summary if s["filter"] == "bp-pf"}
     if walking:
+        if particles:
+            shared, pooled = shared_localization(args.folder / "scans.csv.gz")
+            write_table(args.folder / "localization_common.csv", shared)
+            write_table(args.folder / "localization_common_summary.csv", pooled)
+            print(f"Position RMSE on matches shared by all methods from frame {WARMUP}")
+            for r in pooled:
+                if r["matches"]:
+                    print(
+                        f"{r['speed']:g} m/s   {r['filter']:<9} {r['rmse_m']:.4f} m   "
+                        f"BP-PF minus method {r['pf_minus_method_mm']:+.2f} mm [{r['low_mm']:+.2f}, {r['high_mm']:+.2f}]"
+                    )
         positions, pairs = localization(args.folder / "scans.csv.gz")
         write_table(args.folder / "localization.csv", positions)
         write_table(args.folder / "localization_summary.csv", pairs)
@@ -272,17 +332,28 @@ def main():
                     f"estimated {s['mean_estimated_gap']:.3f} m   true {s['mean_true_gap']:.3f} m   MAE {s['separation_mae']:.3f} m"
                 )
     if args.plot:
-        from .plot import comparison, encounter, localization_plot, walk_profile
+        from .plot import common_plot, comparison, encounter, localization_plot, walk_profile
 
         comparison(summary, args.folder / "comparison.png")
         if walking:
             walk_profile(curves, args.folder / "walk.png")
+            if particles:
+                speeds = sorted({r["speed"] for r in shared})
+                for speed in speeds:
+                    suffix = f"-{speed}" if len(speeds) > 1 else ""
+                    rows = [r for r in shared if r["speed"] == speed]
+                    common_plot(
+                        rows,
+                        next(r["trials"] for r in pooled if r["speed"] == speed),
+                        particles[speed],
+                        args.folder / f"localization-common{suffix}.png",
+                    )
             for pair in pairs:
                 name, speed = pair["filter"], pair["speed"]
                 if name == "bp-skf2":
                     continue
                 rows = [r for r in positions if r["speed"] == speed and r["filter"] == name]
-                suffix = f"-{speed}" if len(pairs) > len(FILTERS) - 1 else ""
+                suffix = f"-{speed}" if len(pairs) > len(SKF_FILTERS) else ""
                 localization_plot(rows, pair, args.folder / f"localization-{name}{suffix}.png")
         else:
             encounter(blocks, args.folder / "scans.csv.gz", args.folder / "encounter.png")

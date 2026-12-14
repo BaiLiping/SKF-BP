@@ -3,8 +3,8 @@ import pytest
 from numpy.testing import assert_allclose
 
 from skf_bp import Model
-from skf_bp.experiment import FILTERS, identity, run_batch
-from skf_bp.localization import localization
+from skf_bp.experiment import FILTERS, SKF_FILTERS, identity, run_batch, run_filter
+from skf_bp.localization import localization, shared_localization
 from skf_bp.report import profiles, read_trials, summarize
 from skf_bp.scenario import parallel, passing
 
@@ -113,7 +113,7 @@ def test_default_walk_report(tmp_path):
     curves = profiles(tmp_path / "scans.csv.gz", blocks)
     assert_allclose(summary[1]["walking_delta"], 0, atol=1e-10)
     frames, paired = localization(tmp_path / "scans.csv.gz")
-    assert len(frames) == 32 * (len(FILTERS) - 1)
+    assert len(frames) == 32 * len(SKF_FILTERS)
     assert_allclose(
         next(r["delta_mm"] for r in paired if r["filter"] == "bp-skf2"), 0, atol=1e-7
     )
@@ -122,6 +122,13 @@ def test_default_walk_report(tmp_path):
             r["matches"] for r in frames if r["filter"] == result["filter"] and r["frame"] >= 5
         )
 
+    common, pooled = shared_localization(tmp_path / "scans.csv.gz")
+    assert len(common) == 32 and len(pooled) == len(FILTERS)
+    assert all(r["matches"] == sum(f["matches"] for f in common[5:]) for r in pooled)
+    assert common[0]["matches"] == 0 and common[0]["bp-pf_rmse_m"] is None
+    assert next(r for r in pooled if r["filter"] == "bp-pf")["pf_minus_method_mm"] == 0
+    assert next(r for r in summary if r["filter"] == "bp-pf")["walking_pf_minus_method"] == 0
+    assert blocks[1.3, "bp-pf"][100]["num_particles"] == "1024"
     for row in summary:
         assert row["scenario"] == "parallel" and "crossing" not in row
         path = [r for r in curves if r["filter"] == row["filter"]]
@@ -133,3 +140,25 @@ def test_default_walk_report(tmp_path):
             row["separation_mae"],
             np.mean([abs(r["mean_estimated_gap"] - r["separation"]) for r in matched]),
         )
+
+
+def test_particle_stream_is_reproducible_and_independent_of_measurements():
+    frames = parallel(102, scans=31)
+    baseline = run_filter("bp-ekf", frames)[1]
+
+    def positions(seed, particles):
+        _, data = run_filter("bp-pf", frames, seed=seed, particles=particles)
+        return [[r[k] for k in ("xa", "ya", "xb", "yb")] for r in data]
+
+    original = positions(102, 256)
+    assert_allclose(positions(102, 256), original, atol=0, rtol=0)
+    assert not np.allclose(positions(103, 256), original, equal_nan=True)
+    assert not np.allclose(positions(102, 512), original, equal_nan=True)
+    assert_allclose(
+        [r["gospa"] for r in baseline],
+        [r["gospa"] for r in run_filter("bp-ekf", frames)[1]],
+        atol=0,
+        rtol=0,
+    )
+    with pytest.raises(ValueError):
+        positions(102, 1)

@@ -88,3 +88,42 @@ def test_localization_export_against_raw_residuals():
         [float(pooled["ekf_rmse_m"]), float(pooled["skf_rmse_m"])],
         np.sqrt(np.mean(after, axis=0)),
     )
+
+
+def test_all_method_comparison_matches_raw_positions():
+    from skf_bp.experiment import FILTERS
+    from skf_bp.localization import shared_localization
+
+    folder = Path(__file__).resolve().parents[1] / "experiment"
+    scans = folder / "scans.csv.gz"
+    errors = {}
+    with gzip.open(scans, "rt") as stream:
+        for record in csv.DictReader(stream):
+            for walker in "ab":
+                if int(record["id_" + walker]) > 0:
+                    key = record["seed"], int(record["scan"]), walker
+                    errors.setdefault(key, {})[record["filter"]] = sum(
+                        (float(record[a + walker]) - float(record["true_" + a + walker])) ** 2
+                        for a in "xy"
+                    )
+    common = [(k, v) for (_, k, _), v in errors.items() if set(v) == set(FILTERS)]
+    frames, summary = shared_localization(scans)
+    assert len(frames) == 101
+    for row in frames:
+        samples = [v for t, v in common if t == row["frame"]]
+        assert row["matches"] == len(samples)
+        for name in FILTERS:
+            if samples:
+                assert_allclose(
+                    row[name + "_rmse_m"], np.sqrt(np.mean([v[name] for v in samples]))
+                )
+            else:
+                assert row[name + "_rmse_m"] is None
+    after = [v for t, v in common if t >= WARMUP]
+    assert len(after) > 0
+    pf_rmse = np.sqrt(np.mean([v["bp-pf"] for v in after]))
+    for r in summary:
+        assert r["matches"] == len(after)
+        rmse = np.sqrt(np.mean([v[r["filter"]] for v in after]))
+        assert_allclose(r["rmse_m"], rmse)
+        assert_allclose(r["pf_minus_method_mm"], 1000 * (pf_rmse - rmse), atol=1e-10)

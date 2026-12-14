@@ -8,7 +8,8 @@ from matplotlib import pyplot as plt
 from matplotlib.lines import Line2D
 from matplotlib.widgets import Slider
 
-from . import BPEKF, BPSKF
+from . import BPEKF, BPPF, BPSKF
+from .experiment import DEFAULT_PARTICLES
 from .plot import BLUE, GRID, INK, MUTED, ORANGE, TEAL, axes_style
 from .scenario import SPACING, SPEED_DIFFERENCE, WALK_SPEED, parallel, passing
 
@@ -24,6 +25,7 @@ def replay(
     scenario="parallel",
     speed_difference=SPEED_DIFFERENCE,
     spacing=SPACING,
+    particles=DEFAULT_PARTICLES,
 ):
     if scenario == "parallel":
         speed = WALK_SPEED if speed is None else speed
@@ -39,12 +41,13 @@ def replay(
         description = f"{speed:g} m/s per target at scan 50"
     else:
         raise ValueError(f"Unknown scenario {scenario}")
-    solvers = [BPEKF(), BPSKF(order=order)]
+    solvers = [BPEKF(), BPSKF(order=order), BPPF(seed=seed, num_particles=particles)]
+    labels = ["BP-EKF", f"BP-SKF · order {order}", f"BP-PF · {particles:,} particles"]
     # Only the observations are visible to the trackers.
     results = [[solver.step(f.detections) for f in frames] for solver in solvers]
     truth = np.array([f.truth[:, :2] for f in frames])
-    fig, axes = plt.subplots(1, 2, figsize=(11, 6.8), sharex=True, sharey=True)
-    fig.subplots_adjust(left=0.085, right=0.97, top=0.805, bottom=0.245, wspace=0.13)
+    fig, axes = plt.subplots(1, 3, figsize=(15, 6.8), sharex=True, sharey=True)
+    fig.subplots_adjust(left=0.063, right=0.97, top=0.805, bottom=0.245, wspace=0.13)
     fig.text(0.06, 0.918, title, weight="bold", size=19, color=INK)
     fig.text(
         0.06,
@@ -89,9 +92,7 @@ def replay(
         points = truth[start : t + 1].reshape(-1, 2)
         middle = (points.max(axis=0) + points.min(axis=0)) / 2
         radius = max(6, np.ptp(points, axis=0).max() * 0.63 + 2)
-        for ax, method, reports in zip(
-            axes, ["BP-EKF", f"BP-SKF · order {order}"], results, strict=True
-        ):
+        for ax, method, reports in zip(axes, labels, results, strict=True):
             ax.clear()
             axes_style(ax)
             ax.grid(axis="y", color=GRID, lw=0.8)
@@ -163,6 +164,9 @@ def main():
     parser.add_argument("--speed-difference", type=float, default=SPEED_DIFFERENCE)
     parser.add_argument("--spacing", type=float, default=SPACING)
     parser.add_argument("--order", type=int, choices=[2, 3, 4], default=4)
+    parser.add_argument(
+        "--particles", type=int, default=DEFAULT_PARTICLES, help="BP-PF particles per track"
+    )
     parser.add_argument("--scan", type=int, default=50)
     parser.add_argument(
         "--output", type=Path, help="Save a single frame instead of opening the slider"
@@ -179,6 +183,7 @@ def main():
             scenario=args.scenario,
             speed_difference=args.speed_difference,
             spacing=args.spacing,
+            particles=args.particles,
         )
     except ValueError as exc:
         parser.error(str(exc))

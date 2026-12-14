@@ -5,7 +5,7 @@ import gzip
 
 import numpy as np
 
-from .experiment import FILTERS, WARMUP
+from .experiment import FILTERS, SKF_FILTERS, WARMUP
 
 
 def _read_errors(path):
@@ -40,8 +40,8 @@ def _rmse(total, counts):
     return np.sqrt(np.divide(total, counts, out=np.full_like(total, np.nan), where=counts > 0))
 
 
-def compare_pair(errors, *, draws=10000):
-    """Summarize [seed, frame, walker, method, xy] errors for one pair of filters."""
+def _pool(errors, draws):
+    """Summarize [seed, frame, walker, method, xy] errors on positions shared by every method."""
     errors = np.asarray(errors, dtype=float)
     matched = np.isfinite(errors).all(axis=(-1, -2))
     squared = np.where(matched[..., None, None], errors**2, 0.0)
@@ -53,16 +53,25 @@ def compare_pair(errors, *, draws=10000):
     window = slice(WARMUP, None)
     by_seed = squared[:, window].sum(axis=(1, 2))
     n = matched[:, window].sum(axis=(1, 2))
-    summary = dict(matches=int(n.sum()))
-    if n.sum():
-        rmse = _rmse(by_seed.sum(axis=(0, 2)), n.sum())
-        axis_errors = np.sqrt(by_seed.sum(axis=0) / n.sum())
-        idx = np.random.default_rng(20261214).integers(len(n), size=(draws, len(n)))
-        boot = _rmse(by_seed.sum(axis=-1)[idx].sum(axis=1), n[idx].sum(axis=1)[:, None])
+    if not n.sum():
+        return counts, per_frame, None
+    rmse = _rmse(by_seed.sum(axis=(0, 2)), n.sum())
+    axis_errors = np.sqrt(by_seed.sum(axis=0) / n.sum())
+    idx = np.random.default_rng(20261214).integers(len(n), size=(draws, len(n)))
+    boot = _rmse(by_seed.sum(axis=-1)[idx].sum(axis=1), n[idx].sum(axis=1)[:, None])
+    return counts, per_frame, (rmse, axis_errors, boot)
+
+
+def compare_pair(errors, *, draws=10000):
+    """Retain the original two-filter estimates for each SKF order."""
+    counts, per_frame, pooled = _pool(errors, draws)
+    summary = dict(matches=int(counts[WARMUP:].sum()))
+    if pooled is None:
+        values = (None,) * 9
+    else:
+        rmse, axis_errors, boot = pooled
         low, high = np.nanquantile(1000 * (boot[:, 1] - boot[:, 0]), [0.025, 0.975])
         values = (*rmse, 1000 * (rmse[1] - rmse[0]), low, high, *axis_errors.ravel())
-    else:
-        values = (None,) * 9
     fields = (
         "ekf_rmse_m",
         "skf_rmse_m",
@@ -78,22 +87,28 @@ def compare_pair(errors, *, draws=10000):
     return counts, per_frame, summary
 
 
-def localization(path):
-    """Compare each SKF order with BP-EKF using their pairwise common support."""
+def _grids(path):
     groups = _read_errors(path)
-    frames, summary = [], []
     for speed in sorted({s for s, _, _ in groups}):
         seeds = sorted({seed for s, seed, _ in groups if s == speed})
         length = 1 + max(t for s, _, t in groups if s == speed)
         grid = [groups[speed, seed, t] for seed in seeds for t in range(length)]
-        for name in reversed(FILTERS[1:]):
-            errors = (
-                np.array([[g["bp-ekf"], g[name]] for g in grid])
-                .reshape(len(seeds), length, 2, 2, 2)
-                .swapaxes(2, 3)
-            )
+        yield speed, len(seeds), length, grid
+
+
+def _errors(grid, methods, trials, length):
+    data = np.array([[g[name] for name in methods] for g in grid])
+    return data.reshape(trials, length, len(methods), 2, 2).swapaxes(2, 3)
+
+
+def localization(path):
+    """Compare each SKF order with BP-EKF using their pairwise common support."""
+    frames, summary = [], []
+    for speed, trials, length, grid in _grids(path):
+        for name in reversed(SKF_FILTERS):
+            errors = _errors(grid, ("bp-ekf", name), trials, length)
             counts, rmse, stats = compare_pair(errors)
-            summary.append(dict(speed=speed, filter=name, trials=len(seeds), **stats))
+            summary.append(dict(speed=speed, filter=name, trials=trials, **stats))
             for t, (ekf, skf) in enumerate(rmse):
                 frames.append(
                     dict(
@@ -106,4 +121,45 @@ def localization(path):
                         delta_mm=1000 * (skf - ekf) if counts[t] else None,
                     )
                 )
+    return frames, summary
+
+
+def shared_localization(path):
+    """Per-frame errors and paired intervals on exactly the same walkers for all methods."""
+    frames, summary = [], []
+    for speed, trials, length, grid in _grids(path):
+        errors = _errors(grid, FILTERS, trials, length)
+        counts, per_frame, pooled = _pool(errors, 10000)
+        for t, values in enumerate(per_frame):
+            row = dict(speed=speed, frame=t, matches=int(counts[t]))
+            for name, value in zip(FILTERS, values, strict=True):
+                row[name + "_rmse_m"] = value if counts[t] else None
+            frames.append(row)
+        reference = FILTERS.index("bp-pf")
+        for j, name in enumerate(FILTERS):
+            row = dict(
+                speed=speed, filter=name, trials=trials, matches=int(counts[WARMUP:].sum())
+            )
+            if pooled is None:
+                row.update(
+                    rmse_m=None,
+                    x_m=None,
+                    y_m=None,
+                    pf_minus_method_mm=None,
+                    low_mm=None,
+                    high_mm=None,
+                )
+            else:
+                rmse, axis, boot = pooled
+                diff = 1000 * (boot[:, reference] - boot[:, j])
+                low, high = np.nanquantile(diff, [0.025, 0.975])
+                row.update(
+                    rmse_m=rmse[j],
+                    x_m=axis[j, 0],
+                    y_m=axis[j, 1],
+                    pf_minus_method_mm=1000 * (rmse[reference] - rmse[j]),
+                    low_mm=low,
+                    high_mm=high,
+                )
+            summary.append(row)
     return frames, summary

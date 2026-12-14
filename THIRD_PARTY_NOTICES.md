@@ -2,11 +2,16 @@
 
 The baseline and the shared point-target BP recursion in `skf_bp/_bp/` are
 from [BaiLiping/BP_Filters at 9a58d9d](https://github.com/BaiLiping/BP_Filters/tree/9a58d9dec143a4dabb202907fe31ba9e06210f7e/bp_filters)
-under the [MIT license](LICENSE), copyright 2022–2026 Liping Bai. The five
-files `model.py`, `filters/point.py`, `filters/bp_ekf.py`, `util/association.py`
-and `util/kinematics.py` are unchanged. Package initializers in the snapshot
+under the [MIT license](LICENSE), copyright 2022–2026 Liping Bai. The six
+files `model.py`, `filters/point.py`, `filters/bp_ekf.py`, `filters/bp_pf.py`,
+`util/association.py` and `util/kinematics.py` are unchanged. Package initializers in the snapshot
 are empty. The two-target simulator adapts the midpoint construction in
 [simulation/scenarios.py](https://github.com/BaiLiping/BP_Filters/blob/9a58d9dec143a4dabb202907fe31ba9e06210f7e/simulation/scenarios.py).
+
+The [BP-PF backend](skf_bp/_bp/filters/bp_pf.py) builds on the Python
+[TrackerBP.py](https://github.com/BaiLiping/BPTargetHandover/blob/d78dbc7835b4c59a64b4db4fa0ccf1dfc22fd4fd/TrackerBP.py)
+by Liping Bai (copyright 2025, MIT) and Florian Meyer's
+[MTT-PIEEE-18](https://github.com/meyer-ucsd/MTT-PIEEE-18).
 
 The original BP-EKF adapts [TrackerBP_centralized_EKF.py](https://github.com/BaiLiping/BPTargetHandover/blob/d78dbc7835b4c59a64b4db4fa0ccf1dfc22fd4fd/TrackerBP_centralized_EKF.py)
 from BPTargetHandover, copyright 2025 Liping Bai, MIT. The association
