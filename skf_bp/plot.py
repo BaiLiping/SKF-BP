@@ -9,7 +9,7 @@ from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 from matplotlib.ticker import MaxNLocator
 
-from .experiment import consensus
+from .experiment import WARMUP, consensus
 
 INK = "#142e41"
 MUTED = "#4d6473"
@@ -43,9 +43,16 @@ def comparison(rows, path):
     speeds = sorted({r["speed"] for r in rows}, reverse=True)
     data = {(r["speed"], r["filter"]): r for r in rows}
     n = rows[0]["trials"]
+    walking = rows[0]["scenario"] == "parallel"
+    metric = "walking" if walking else "crossing"
+    reverse = "Reversed" if walking else "Swapped"
     fig = canvas(
-        "Two targets passing each other",
-        f"{n} paired trials per speed    /    Gaussian BP association scores    /    Invalid higher moments trigger an order-2 retry",
+        "Two walkers moving in parallel" if walking else "Two targets passing each other",
+        (
+            f"{n} paired trials per setting    /    {rows[0]['spacing']:g} m lateral spacing    /    Invalid higher moments trigger an order-2 retry"
+            if walking
+            else f"{n} paired trials per speed    /    Gaussian BP association scores    /    Invalid higher moments trigger an order-2 retry"
+        ),
     )
     a = fig.add_axes((0.17, 0.23, 0.36, 0.46))
     b = fig.add_axes((0.59, 0.23, 0.31, 0.46))
@@ -66,9 +73,9 @@ def comparison(rows, path):
             ticks.append(y)
             labels.append(name)
             if j:
-                delta = 1000 * row["crossing_delta"]
-                low = 1000 * row["crossing_low"]
-                high = 1000 * row["crossing_high"]
+                delta = 1000 * row[metric + "_delta"]
+                low = 1000 * row[metric + "_low"]
+                high = 1000 * row[metric + "_high"]
                 a.plot([low, high], [y, y], color=color, lw=2.2, solid_capstyle="round")
                 a.scatter(delta, y, s=56, c=color, zorder=3)
                 a.annotate(
@@ -84,7 +91,7 @@ def comparison(rows, path):
             else:
                 a.scatter(0, y, s=40, marker="D", c=INK, zorder=3)
                 a.annotate(
-                    f"BP-EKF  {row['crossing']:.3f} m",
+                    f"BP-EKF  {row[metric]:.3f} m",
                     (0, y),
                     xytext=(10, -3),
                     textcoords="offset points",
@@ -101,7 +108,9 @@ def comparison(rows, path):
             b.text(
                 1.025,
                 y,
-                f"{row['swapped']} swap" + ("" if row["swapped"] == 1 else "s"),
+                f"{row['swapped']} reversed"
+                if walking
+                else f"{row['swapped']} swap" + ("" if row["swapped"] == 1 else "s"),
                 transform=b.get_yaxis_transform(),
                 color=INK,
                 va="center",
@@ -110,7 +119,9 @@ def comparison(rows, path):
         a.text(
             -0.31,
             i * 4 - 0.67,
-            f"{speed:g} m/s per target",
+            f"{speed:.2f} and {speed + row['speed_difference']:.2f} m/s"
+            if walking
+            else f"{speed:g} m/s per target",
             transform=a.get_yaxis_transform(),
             size=11,
             weight="bold",
@@ -121,14 +132,28 @@ def comparison(rows, path):
     a.xaxis.set_major_locator(MaxNLocator(nbins=5))
     a.set_xlabel("Difference from BP-EKF (mm)", color=MUTED, labelpad=9)
     b.set_xlabel("Number of trials", color=MUTED, labelpad=9)
-    fig.text(0.055, 0.767, "Crossing GOSPA", size=14, weight="bold", color=INK)
+    fig.text(
+        0.055,
+        0.767,
+        "Walking GOSPA" if walking else "Crossing GOSPA",
+        size=14,
+        weight="bold",
+        color=INK,
+    )
     fig.text(0.26, 0.768, "Lower is better  ·  paired 95% intervals", size=10, color=MUTED)
-    fig.text(0.59, 0.767, "Identity after the pass", size=14, weight="bold", color=INK)
+    fig.text(
+        0.59,
+        0.767,
+        "Early vs. late ID assignments" if walking else "Identity after the pass",
+        size=14,
+        weight="bold",
+        color=INK,
+    )
     fig.legend(
         handles=[
             Patch(facecolor=c, label=label)
             for c, label in zip(
-                colors, ["Kept", "Swapped", "Changed ID", "Unresolved"], strict=True
+                colors, ["Kept", reverse, "Changed ID", "Unresolved"], strict=True
             )
         ],
         loc="lower left",
@@ -143,7 +168,11 @@ def comparison(rows, path):
     fig.text(
         0.055,
         0.044,
-        "GOSPA is averaged over 11 scans around the pass. The order-2 control matches BP-EKF to numerical precision.",
+        (
+            f"GOSPA starts at scan {WARMUP}. ID outcomes compare two ten-scan windows. The order-2 control matches BP-EKF to numerical precision."
+            if walking
+            else "GOSPA is averaged over 11 scans around the pass. The order-2 control matches BP-EKF to numerical precision."
+        ),
         color=MUTED,
         size=10,
     )
@@ -239,5 +268,113 @@ def encounter(blocks, scans_path, path):
         ha="center",
         size=9.8,
         color=MUTED,
+    )
+    fig.savefig(path, dpi=160)
+
+
+def walk_profile(curves, path):
+    """Show the geometry and the estimated separation while the walkers move together."""
+    # Geometry and relative velocity are shared if multiple starting speeds are run.
+    sample = curves[0]
+    delta = sample["speed_difference"]
+    spacing = sample["spacing"]
+    scans = sorted({r["scan"] for r in curves if r["scan"] >= WARMUP})
+    end = scans[-1]
+    lead = delta * end
+    fig = canvas(
+        "How far apart are the walkers?",
+        f"Parallel paths   /   {spacing:g} m sideways   /   B gains {delta:g} m every second   /   One scan per second",
+    )
+    a = fig.add_axes((0.08, 0.24, 0.34, 0.43))
+    b = fig.add_axes((0.535, 0.24, 0.42, 0.43))
+    for ax in [a, b]:
+        axes_style(ax)
+        ax.grid(axis="y", color=GRID, lw=0.8)
+    a.set_title(
+        "B’s position relative to A", loc="left", color=INK, weight="bold", size=14, pad=23
+    )
+    a.set_xlim(-0.18 * lead, 1.18 * lead)
+    a.set_ylim(-0.3 * spacing, 1.36 * spacing)
+    a.set_yticks([0, spacing])
+    a.set_xticks([0, lead / 2, lead])
+    a.set_ylabel("Lateral offset (m)", color=MUTED, labelpad=8)
+    a.set_xlabel("B’s lead (m)", color=MUTED, labelpad=8)
+    a.plot([0, lead], [0, spacing], ls="--", color=INK, lw=1.8)
+    a.text(
+        0.55 * lead,
+        0.42 * spacing,
+        f"{np.hypot(lead, spacing):.2f} m at the end",
+        color=INK,
+        fontsize=11,
+        weight="bold",
+    )
+    a.scatter([0], [0], s=90, c=BLUE, zorder=3)
+    a.annotate(
+        "Walker A",
+        (0, 0),
+        xytext=(13, -5),
+        textcoords="offset points",
+        weight="bold",
+        fontsize=11,
+        color=BLUE,
+    )
+    a.plot([0, lead], [spacing, spacing], lw=2, color=ORANGE)
+    for t in (0, end // 2, end):
+        a.scatter(t * delta, spacing, c=ORANGE, s=85, ec="white", zorder=4)
+        a.annotate(
+            f"B at {t} s",
+            (t * delta, spacing),
+            xytext=(0, 12),
+            ha="center",
+            textcoords="offset points",
+            color=ORANGE,
+            fontsize=10,
+            weight="bold",
+        )
+    b.set_title(
+        "Mean estimated distance", loc="left", color=INK, weight="bold", size=14, pad=23
+    )
+    b.set_xlabel("Scan", color=MUTED, labelpad=8)
+    b.set_ylabel("Distance (m)", color=MUTED, labelpad=8)
+    b.plot(
+        scans,
+        np.hypot(spacing, np.array(scans) * delta),
+        ls="--",
+        lw=2.2,
+        color=BLUE,
+        label="True gap",
+    )
+    for (name, (label, c)), marker in zip(METHODS.items(), ["o", "s", "^"], strict=True):
+        # Weight by the number of matched pairs, including for different base speeds.
+        series = [r for r in curves if r["filter"] == name]
+        x, y = [], []
+        for start in range(WARMUP, end + 1, 8):
+            group = [r for r in series if start <= r["scan"] < start + 8 and r["paired_scans"]]
+            x.append((start + min(end, start + 7)) / 2)
+            y.append(
+                np.average(
+                    [r["mean_estimated_gap"] for r in group],
+                    weights=[r["paired_scans"] for r in group],
+                )
+                if group
+                else np.nan
+            )
+        b.plot(x, y, marker=marker, ms=5, color=c, lw=1.65, label=label)
+    b.legend(
+        ncols=4,
+        frameon=False,
+        loc="lower center",
+        bbox_to_anchor=(0.5, 1.0),
+        fontsize=9,
+        handlelength=1.6,
+        columnspacing=1.25,
+    )
+    b.set_xlim(WARMUP, end)
+    fig.text(
+        0.055,
+        0.045,
+        "Eight-scan averages from scan 5 onward use only frames with two matches. The three estimated curves can overlap.",
+        color=MUTED,
+        size=10,
     )
     fig.savefig(path, dpi=160)

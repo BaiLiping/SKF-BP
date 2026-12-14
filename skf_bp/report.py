@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .experiment import FILTERS, HALF_WINDOW
+from .experiment import FILTERS, HALF_WINDOW, WARMUP
 
 LABELS = ("kept", "swapped", "changed", "unresolved")
 
@@ -20,10 +20,29 @@ def write_table(path, rows):
         writer.writerows(rows)
 
 
+def scenario_info(record):
+    # The original passing CSV predates the scenario column.
+    kind = record.get("scenario", "passing")
+    if kind == "passing":
+        return {"scenario": kind}
+    if kind != "parallel":
+        raise ValueError(f"Unknown scenario {kind}")
+    return dict(
+        scenario=kind,
+        speed_difference=float(record["speed_difference"]),
+        spacing=float(record["spacing"]),
+    )
+
+
 def read_trials(path):
     blocks = defaultdict(dict)
+    settings = None
     with path.open(encoding="utf-8", newline="") as stream:
         for record in csv.DictReader(stream):
+            info = scenario_info(record)
+            if settings is not None and settings != info:
+                raise ValueError("Mixed scenario settings in trial file")
+            settings = info
             key = float(record["speed"]), record["filter"]
             seed = int(record["seed"])
             if seed in blocks[key] or record["identity"] not in LABELS:
@@ -38,6 +57,8 @@ def summarize(blocks):
     out = []
     for speed in sorted({s for s, _ in blocks}, reverse=True):
         seeds = sorted(blocks[speed, "bp-ekf"])
+        if not seeds:
+            raise ValueError(f"Missing BP-EKF baseline for {speed} m/s")
         # The independent units are trials. All methods use the same resampled
         # seeds within a speed. Never bootstrap correlated scans as iid.
         rng = np.random.default_rng(20261214)
@@ -47,12 +68,23 @@ def summarize(blocks):
             if sorted(blocks[speed, name]) != seeds:
                 raise ValueError(f"Incomplete pairs for {speed} m/s, {name}")
             data = [blocks[speed, name][s] for s in seeds]
-            row = dict(speed=speed, filter=name, trials=len(seeds))
+            info = scenario_info(data[0])
+            walking = info["scenario"] == "parallel"
+            row = dict(**info, speed=speed, filter=name, trials=len(seeds))
 
             def total(key, data=data):
                 return sum(float(r[key] or 0) for r in data)
 
-            for key in ["gospa", "crossing"]:
+            if walking:
+                pairs = int(total("paired_scans"))
+                row["paired_scans"] = pairs
+                for field, column in [
+                    ("separation_mae", "separation_error_sum"),
+                    ("mean_estimated_gap", "estimated_sum"),
+                    ("mean_true_gap", "true_sum"),
+                ]:
+                    row[field] = total(column) / pairs if pairs else None
+            for key in ["gospa", "walking" if walking else "crossing"]:
                 base = np.array([float(r[key]) for r in baseline])
                 scores = np.array([float(r[key]) for r in data])
                 diff = scores - base
@@ -60,6 +92,9 @@ def summarize(blocks):
                     raise ValueError("Nonfinite scores")
                 row[key] = scores.mean()
                 row[key + "_delta"] = diff.mean()
+                if walking and key == "walking":
+                    row["walking_median_delta"] = float(np.median(diff))
+                    row["walking_wins"] = int(np.sum(diff < -1e-10))
                 low, high = np.quantile(diff[indices].mean(axis=1), [0.025, 0.975])
                 row[key + "_low"] = low
                 row[key + "_high"] = high
@@ -95,6 +130,9 @@ def summarize(blocks):
 
 def profiles(path, blocks):
     """Audit the scan records, and return mean GOSPA curves and paired differences."""
+    first_group = next(iter(blocks.values()))
+    info = scenario_info(next(iter(first_group.values())))
+    walking = info["scenario"] == "parallel"
     curves = defaultdict(list)
     reference = {}
     max_control_error = 0.0
@@ -107,7 +145,7 @@ def profiles(path, blocks):
                 int(record["seed"]),
                 int(record["scan"]),
             )
-            if seed not in blocks[speed, name]:
+            if scenario_info(record) != info or seed not in blocks[speed, name]:
                 raise ValueError("Mismatched scan and trial files")
             tag = (speed, name, seed, k)
             if tag in seen:
@@ -123,16 +161,27 @@ def profiles(path, blocks):
             base = reference[key]
             if name == "bp-skf2":
                 max_control_error = max(max_control_error, abs(score - base))
-            curves[speed, name, k].append((score, score - base, int(record["fallbacks"])))
+            entry = (score, score - base, int(record["fallbacks"]))
+            if walking:
+                gap = float(record["separation"])
+                estimated = float(record["estimated_separation"])
+                expected = np.hypot(info["spacing"], k * info["speed_difference"])
+                if not np.isclose(gap, expected) or np.isfinite(estimated) != (
+                    int(record["misses"]) == 0
+                ):
+                    raise ValueError("Inconsistent walker separation")
+                entry += (gap, estimated)
+            curves[speed, name, k].append(entry)
     if not curves:
         raise ValueError("No scan scores")
     out = []
     for (speed, name, k), values in sorted(curves.items()):
         if len(values) != len(blocks[speed, name]):
             raise ValueError("Incomplete scan results")
-        y, d, f = np.array(values).T
+        y, d, f, *gaps = np.array(values).T
         out.append(
             dict(
+                **info,
                 speed=speed,
                 filter=name,
                 scan=k,
@@ -142,15 +191,28 @@ def profiles(path, blocks):
                 scans_with_fallback=int(np.count_nonzero(f)),
             )
         )
+        if walking:
+            truth, est = gaps
+            matched = est[np.isfinite(est)]
+            out[-1].update(
+                separation=truth[0],
+                paired_scans=len(matched),
+                mean_estimated_gap=matched.mean() if len(matched) else None,
+            )
     for (speed, name), trials in blocks.items():
         by_time = [row for row in out if row["speed"] == speed and row["filter"] == name]
         mid = len(by_time) // 2
         if [r["scan"] for r in by_time] != list(range(len(by_time))):
             raise ValueError("Missing or unordered scans")
-        for key, group in [
-            ("gospa", by_time),
-            ("crossing", by_time[mid - HALF_WINDOW : mid + HALF_WINDOW + 1]),
-        ]:
+        if walking:
+            window = ("walking", by_time[WARMUP:])
+            if sum(r["paired_scans"] for r in window[1]) != sum(
+                int(r["paired_scans"]) for r in trials.values()
+            ):
+                raise ValueError("Inconsistent paired scan counts")
+        else:
+            window = ("crossing", by_time[mid - HALF_WINDOW : mid + HALF_WINDOW + 1])
+        for key, group in [("gospa", by_time), window]:
             from_scans = np.mean([row["gospa"] for row in group])
             from_trials = np.mean([float(r[key]) for r in trials.values()])
             if not np.isclose(from_scans, from_trials, rtol=0, atol=1e-10):
@@ -173,20 +235,37 @@ def main():
     curves = profiles(args.folder / "scans.csv.gz", blocks)
     write_table(args.folder / "summary.csv", summary)
     write_table(args.folder / "profile.csv", curves)
+    walking = summary[0]["scenario"] == "parallel"
+    metric = "walking" if walking else "crossing"
+    title = f"walk from scan {WARMUP}" if walking else f"pass ±{HALF_WINDOW} scans"
     print(
-        f"Speed  Method    Mean GOSPA   ±{HALF_WINDOW} scans    Paired crossing difference [95% CI]   IDs kept/swapped/changed/unclear"
+        f"Speed (m/s)   Method      All scans    {title}    Paired difference [95% CI]    IDs kept/reversed/changed/unclear"
     )
     for s in summary:
         counts = "/".join(str(s[k]) for k in LABELS)
+        label = f"{s['speed']:.2f}"
+        if walking:
+            label += f" / {s['speed'] + s['speed_difference']:.2f}"
         print(
-            f"{s['speed']:4.1f}   {s['filter']:<9} {s['gospa']:8.4f} m   {s['crossing']:8.4f} m    "
-            f"{s['crossing_delta']:+.4f} [{s['crossing_low']:+.4f}, {s['crossing_high']:+.4f}] m       {counts}"
+            f"{label:<13} {s['filter']:<9} {s['gospa']:8.4f} m   {s[metric]:8.4f} m    "
+            f"{s[metric + '_delta']:+.4f} [{s[metric + '_low']:+.4f}, {s[metric + '_high']:+.4f}] m       {counts}"
         )
+    if walking:
+        print("Distance between walkers on scans with two matches after warm-up")
+        for s in summary:
+            if s["paired_scans"]:
+                print(
+                    f"{s['speed']:.2f} / {s['speed'] + s['speed_difference']:.2f}  {s['filter']:<9} "
+                    f"estimated {s['mean_estimated_gap']:.3f} m   true {s['mean_true_gap']:.3f} m   MAE {s['separation_mae']:.3f} m"
+                )
     if args.plot:
-        from .plot import comparison, encounter
+        from .plot import comparison, encounter, walk_profile
 
         comparison(summary, args.folder / "comparison.png")
-        encounter(blocks, args.folder / "scans.csv.gz", args.folder / "encounter.png")
+        if walking:
+            walk_profile(curves, args.folder / "walk.png")
+        else:
+            encounter(blocks, args.folder / "scans.csv.gz", args.folder / "encounter.png")
 
 
 if __name__ == "__main__":

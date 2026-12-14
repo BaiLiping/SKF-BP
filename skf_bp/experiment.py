@@ -7,6 +7,7 @@ import io
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict
+from functools import partial
 from pathlib import Path
 from time import process_time
 
@@ -14,19 +15,21 @@ import numpy as np
 from bayesian_filter.metrics import calculate_gospa
 
 from ._bp.filters.bp_ekf import BPEKF
-from .scenario import passing
+from ._bp.model import Model
+from .scenario import SPACING, SPEED_DIFFERENCE, WALK_SPEED, parallel, passing, walk_geometry
 from .tracker import BPSKF
 
 FILTERS = ("bp-ekf", "bp-skf2", "bp-skf3", "bp-skf4")
 HALF_WINDOW = 5
+WARMUP = 5
 
 
-def consensus(rows):
-    """Require the same ordered pair in at least 6 of 10 well-separated scans."""
+def consensus(rows, *, min_separation=3.0):
+    """Require the same ordered pair on at least 6 of 10 eligible scans."""
     votes = Counter(
         (r["id_a"], r["id_b"])
         for r in rows
-        if r["separation"] >= 3.0 and r["id_a"] and r["id_b"]
+        if r["separation"] >= min_separation and r["id_a"] and r["id_b"]
     )
     if votes:
         pair, count = votes.most_common(1)[0]
@@ -35,11 +38,18 @@ def consensus(rows):
     return None
 
 
-def identity(rows):
-    """Test persistent swaps away from the geometrically ambiguous crossing."""
-    mid = len(rows) // 2
-    before = consensus(rows[mid - 15 : mid - 5])
-    after = consensus(rows[mid + 6 : mid + 16])
+def identity(rows, scenario="parallel"):
+    """Compare dominant ordered ID pairs in two disjoint ten-scan windows."""
+    if scenario == "parallel":
+        # At the default speeds the walkers never reach the pass's 3 m threshold.
+        before = consensus(rows[WARMUP : WARMUP + 10], min_separation=0.0)
+        after = consensus(rows[-10:], min_separation=0.0)
+    elif scenario == "passing":
+        mid = len(rows) // 2
+        before = consensus(rows[mid - 15 : mid - 5])
+        after = consensus(rows[mid + 6 : mid + 16])
+    else:
+        raise ValueError(f"Unknown scenario {scenario}")
     if before is None or after is None:
         return "unresolved"
     if before == after:
@@ -49,7 +59,7 @@ def identity(rows):
     return "changed"
 
 
-def run_filter(name, frames):
+def run_filter(name, frames, *, scenario="parallel"):
     if name not in FILTERS:
         raise ValueError(f"Unknown tracker {name}")
     tracker = BPEKF() if name == "bp-ekf" else BPSKF(order=int(name[-1]))
@@ -80,14 +90,23 @@ def run_filter(name, frames):
             for j, axis in enumerate(("x", "y")):
                 row["true_" + axis + k] = position[i, j]
                 row[axis + k] = matched[i].mean[j] if i in matched else np.nan
+        if scenario == "parallel":
+            row["estimated_separation"] = (
+                np.linalg.norm(matched[0].mean[:2] - matched[1].mean[:2])
+                if len(matched) == 2
+                else np.nan
+            )
         rows.append(row)
     mid = len(rows) // 2
-    window = rows[mid - HALF_WINDOW : mid + HALF_WINDOW + 1]
+    window = (
+        rows[mid - HALF_WINDOW : mid + HALF_WINDOW + 1]
+        if scenario == "passing"
+        else rows[WARMUP:]
+    )
     matches = sum(2 - r["misses"] for r in rows)
     stats = dict(
         gospa=np.mean([r["gospa"] for r in rows]),
-        crossing=np.mean([r["gospa"] for r in window]),
-        identity=identity(rows),
+        identity=identity(rows, scenario),
         matches=matches,
         loc_sq=sum(r["loc_sq"] for r in rows),
         misses=sum(r["misses"] for r in rows),
@@ -95,23 +114,54 @@ def run_filter(name, frames):
         capped=sum(r["capped"] for r in rows),
         cpu_ms=1000 * elapsed / len(rows),
     )
+    stats["crossing" if scenario == "passing" else "walking"] = np.mean(
+        [r["gospa"] for r in window]
+    )
+    if scenario == "parallel":
+        pairs = [r for r in window if np.isfinite(r["estimated_separation"])]
+        stats["paired_scans"] = len(pairs)
+        stats["separation_error_sum"] = sum(
+            abs(r["estimated_separation"] - r["separation"]) for r in pairs
+        )
+        stats["estimated_sum"] = sum(r["estimated_separation"] for r in pairs)
+        stats["true_sum"] = sum(r["separation"] for r in pairs)
     return stats | (asdict(tracker.diagnostics) if isinstance(tracker, BPSKF) else {}), rows
 
 
-def run_trial(task):
+def run_trial(task, *, scenario="parallel", speed_difference=SPEED_DIFFERENCE, spacing=SPACING):
     seed, speed, scans = task
-    frames = passing(seed, speed=speed, scans=scans)
+    metadata = dict(scenario=scenario, seed=seed, speed=speed)
+    if scenario == "parallel":
+        frames = parallel(
+            seed, speed=speed, scans=scans, speed_difference=speed_difference, spacing=spacing
+        )
+        metadata.update(speed_difference=speed_difference, spacing=spacing)
+    elif scenario == "passing":
+        frames = passing(seed, speed=speed, scans=scans)
+    else:
+        raise ValueError(f"Unknown scenario {scenario}")
     trials, full = [], []
     for name in FILTERS:
-        case = dict(seed=seed, speed=speed, filter=name)
-        stats, rows = run_filter(name, frames)
+        case = dict(**metadata, filter=name)
+        stats, rows = run_filter(name, frames, scenario=scenario)
         trials.append(case | stats)
         full.extend(case | r for r in rows)
     return trials, full
 
 
-def run_batch(output, tasks, workers):
+def run_batch(
+    output,
+    tasks,
+    workers,
+    *,
+    scenario="parallel",
+    speed_difference=SPEED_DIFFERENCE,
+    spacing=SPACING,
+):
     """Store all scores, including difficult seeds. Abort on unhandled errors."""
+    run = partial(
+        run_trial, scenario=scenario, speed_difference=speed_difference, spacing=spacing
+    )
     output.mkdir(exist_ok=True, parents=True)
     with (
         ProcessPoolExecutor(max_workers=workers) as pool,
@@ -119,7 +169,7 @@ def run_batch(output, tasks, workers):
         gzip.GzipFile(output / "scans.csv.gz", "wb", mtime=0) as compressed,
         io.TextIOWrapper(compressed, encoding="utf-8", newline="") as scans,
     ):
-        for i, (summary, data) in enumerate(pool.map(run_trial, tasks), 1):
+        for i, (summary, data) in enumerate(pool.map(run, tasks), 1):
             if i == 1:
                 a = csv.DictWriter(trials, fieldnames=summary[-1].keys(), lineterminator="\n")
                 b = csv.DictWriter(scans, fieldnames=data[0].keys())
@@ -136,19 +186,33 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trials", type=int, default=100)
     parser.add_argument("--seed", type=int, default=100)
-    parser.add_argument("--speed", nargs="+", type=float, default=[1.0, 0.4])
+    parser.add_argument("--scenario", choices=["parallel", "passing"], default="parallel")
+    parser.add_argument(
+        "--speed",
+        nargs="+",
+        type=float,
+        help="A's speed for parallel walks or each target's speed for head-on passes (m/s)",
+    )
+    parser.add_argument(
+        "--speed-difference",
+        type=float,
+        default=SPEED_DIFFERENCE,
+        help="B's speed advantage (m/s)",
+    )
+    parser.add_argument("--spacing", type=float, default=SPACING, help="Lateral separation (m)")
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--scans", type=int, default=101)
     parser.add_argument("--output", type=Path, default=Path("results"))
     args = parser.parse_args()
+    args.speed = args.speed or ([WALK_SPEED] if args.scenario == "parallel" else [1.0, 0.4])
     if (
         args.trials < 1
         or args.workers < 1
         or args.scans < 31
-        or args.scans % 2 != 1
+        or (args.scenario == "passing" and args.scans % 2 != 1)
         or args.seed < 0
     ):
-        parser.error("Use positive counts, a nonnegative seed and an odd scan count >=31")
+        parser.error("Use positive counts, a nonnegative seed and >=31 scans (odd for passing)")
     if len(set(args.speed)) != len(args.speed) or not all(0 < s < np.inf for s in args.speed):
         parser.error("Use distinct, positive, finite encounter speeds")
     tasks = [
@@ -156,7 +220,20 @@ def main():
         for seed in range(args.seed, args.seed + args.trials)
         for speed in args.speed
     ]
-    run_batch(args.output, tasks, args.workers)
+    if args.scenario == "parallel":
+        for speed in args.speed:
+            try:
+                walk_geometry(Model(), speed, args.speed_difference, args.spacing, args.scans)
+            except ValueError as exc:
+                parser.error(str(exc))
+    run_batch(
+        args.output,
+        tasks,
+        args.workers,
+        scenario=args.scenario,
+        speed_difference=args.speed_difference,
+        spacing=args.spacing,
+    )
 
 
 if __name__ == "__main__":

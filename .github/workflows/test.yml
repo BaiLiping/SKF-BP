@@ -16,6 +16,9 @@ jobs:
         env:
           OPENBLAS_NUM_THREADS: "1"
       - run: |
-          mkdir -p results
-          cp experiment/trials.csv experiment/scans.csv.gz results/
-          python -m skf_bp.report results --plot
+          for data in experiment experiment/passing; do
+            mkdir -p "results/$data"
+            cp "$data/trials.csv" "$data/scans.csv.gz" "results/$data/"
+            python -m skf_bp.report "results/$data" --plot
+          done
+          python -m skf_bp.replay --order 2 --output results/replay.png

@@ -1,59 +1,48 @@
 # SKF-BP
 
-Does a Score Kalman filter (SKF) help belief propagation keep track of two
-targets as they pass each other? We changed the continuous state update in
-[BP-EKF](https://github.com/BaiLiping/BP_Filters/tree/9a58d9dec143a4dabb202907fe31ba9e06210f7e)
-and ran the same shuffled detections through four trackers.
+Two people start side by side, **1 m apart**, and walk in the same direction.
+Walker A moves at **1.30 m/s** and B at **1.32 m/s**. After 100 seconds
+B is 2 m ahead and still 1 m to the side. Can a Score Kalman filter (SKF)
+inside belief propagation keep their tracks distinct?
 
-**The swap did not improve tracking in this experiment.** All four methods
-had the same post-crossing identity outcome on every paired trial. The
-higher-order variants took more CPU time and had slightly higher mean errors.
-All four paired 95% intervals for the higher-order differences near the
-crossing include zero.
+[Replay](#replay-the-walk) · [Methods and limitations](experiment/README.md) ·
+[Summary CSV](experiment/summary.csv) · [Tracker](skf_bp/tracker.py) ·
+[Earlier head-on pass](experiment/passing/README.md)
 
-[Methods and limitations](experiment/README.md) · [Tracker](skf_bp/tracker.py) ·
-[Summary CSV](experiment/summary.csv) · [Score Kalman tutorial](https://bailiping.com/score-kalman-filter/) ·
-[MIT license](LICENSE)
+![Walk geometry and true versus estimated distance over 100 seconds](experiment/walk.png)
 
-![Crossing GOSPA differences with paired confidence intervals and counts of identity outcomes at two speeds](experiment/comparison.png)
+## What happened?
 
-## What happened at the crossing?
+In 100 paired trials, each filter received the same shuffled Cartesian detections
+for each seed, with missed observations and clutter. After five startup scans,
+**all four methods overestimated the distance between walkers**. On scans
+with both walkers matched, the estimated gap averaged about 1.99 m, while
+the true gap averaged 1.51 m.
 
-Each target moves at the stated speed in the opposite direction at scan 50.
-The table reports mean GOSPA in metres over scans 45–55. Lower is better.
-Each row uses 100 simulated trials. Seeds 100–199 are shared across speeds.
-
-| Speed per target | BP-EKF | BP-SKF order 2 | BP-SKF order 3 | BP-SKF order 4 | Persistent swaps, each method |
+| Tracker | Mean GOSPA (m) | Mean absolute gap error (m) | IDs kept | Reversed | Unresolved |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 1.0 m/s | 1.4313 | 1.4313 | 1.4324 | 1.4314 | 1 of 100 |
-| 0.4 m/s | 1.4330 | 1.4330 | 1.4342 | 1.4342 | 8 swaps, 86 kept, 6 unresolved |
+| BP-EKF | 1.323 | 0.687 | 42 | 45 | 13 |
+| BP-SKF order 2 | 1.323 | 0.687 | 42 | 45 | 13 |
+| BP-SKF order 3 | 1.325 | 0.689 | 39 | 50 | 11 |
+| BP-SKF order 4 | 1.298 | 0.687 | 48 | 47 | 5 |
 
-Order 2 is the control. Cartesian position measurements and the
-constant-velocity model make each Gaussian update linear. The largest
-single-scan GOSPA difference between BP-EKF and order 2 was
-1.76 × 10⁻¹³ m over 20,200 paired scans.
+Lower GOSPA is better. It accounts for position errors, missed targets and
+false tracks. The ID columns compare dominant assignments on scans 5–14
+and 91–100. They count outcomes per trial. Temporary ID changes between the
+windows can go undetected.
 
-**Orders 3 and 4 use a safeguard.** When a higher-order hit update fails a
-numerical or moment-validity check, that hypothesis is recomputed at order 2.
-This happened for 6.9% and 15.7% of the respective higher-order attempts across
-both speeds. Every higher-order trial needed at least one such retry. The
-results describe these guarded implementations. The association likelihood
-remains Gaussian in all four methods.
+The order-4 mean was 2.5 cm lower than BP-EKF. Its paired 95% interval
+for the difference ran from −6.4 to +0.2 cm, so an advantage is uncertain.
+The higher-order trackers retried invalid hit updates at order 2 in 8.1% of
+order-3 attempts and 25.4% of order-4 attempts. All variants retain the
+Gaussian BP association likelihood. See the [paired analysis](experiment/README.md)
+for how these choices affect interpretation.
 
-## How can the positions look right after a swap?
+![Paired GOSPA differences and identity outcomes for the parallel walk](experiment/comparison.png)
 
-The dashed lines show the true paths projected onto the x-axis. Follow the
-blue track through scan 50. It starts with target A and ends following target
-B. The set of estimated positions can still be close to the truth. GOSPA
-measures that set error without penalizing a label swap, so the experiment
-also checks the persistent IDs before and after the crossing.
+## Replay the walk
 
-![A persistent identity swap in both BP-EKF and order-4 BP-SKF on seed 111](experiment/encounter.png)
-
-## Replay the pass
-
-Use Python 3.10 or later and Git. The install pins the shared
-[Bayesian Filter implementation](https://github.com/BaiLiping/Bayesian_Filter/tree/f67b5e467a68a1a4e53833695c144d09e9533cf3).
+Use Python 3.10 or later and Git.
 
 ```bash
 git clone https://github.com/BaiLiping/SKF-BP.git
@@ -61,27 +50,36 @@ cd SKF-BP
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e ".[dev,plot]"
-python -m skf_bp.replay --seed 111 --speed 0.4 --order 4
+python -m skf_bp.replay
 ```
 
-Move the slider from scan 40 to 59 to follow the same example in 2D.
-The axes follow the targets using truth only for visualization. The tracker
-receives detections alone. On a headless machine add
-`--scan 59 --output results/frame.png` to save a still.
+Move the slider from scan 0 to 100. At scan 50 the faster walker is 1 m
+ahead. The plot follows the true positions for display. Each tracker sees
+only detections.
+
+![BP-EKF and BP-SKF replay showing parallel paths at scan 50, seed 100](experiment/replay.png)
+
+Change the walking speeds and spacing, or save a still on a headless machine.
+
+```bash
+python -m skf_bp.replay --speed 1.30 --speed-difference 0.03 --spacing 1.2 --order 3
+python -m skf_bp.replay --seed 100 --scan 50 --output results/frame.png
+```
 
 ## Reproduce the comparison
 
-The first command generates new data. The second calculates the paired
-differences, checks the scores and draws the figures. Start with `--trials 2`
-for a short run.
+The first command runs all four trackers. The second audits the results,
+computes paired bootstrap intervals and draws both figures. Start with
+`--trials 2` for a short run.
 
 ```bash
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
-python -m skf_bp.experiment --speed 1.0 0.4 --seed 100 --trials 100 --workers 6 --output results
-python -m skf_bp.report results --plot
+python -m skf_bp.experiment --scenario parallel --speed 1.30 --speed-difference 0.02 \
+  --spacing 1.0 --scans 101 --seed 100 --trials 100 --workers 6 --output results/walk
+python -m skf_bp.report results/walk --plot
 ```
 
-To regenerate the figures from the published results without rerunning the trackers,
+To rebuild the figures from the published data, run
 
 ```bash
 mkdir -p results/saved
@@ -89,15 +87,18 @@ cp experiment/trials.csv experiment/scans.csv.gz results/saved/
 python -m skf_bp.report results/saved --plot
 ```
 
+The original [head-on experiment](experiment/passing/README.md) is available
+with `--scenario passing` in both the replay and experiment commands.
+
 ## Use the trackers
 
 ```python
 from skf_bp import BPEKF, BPSKF
-from skf_bp.scenario import passing
+from skf_bp.scenario import parallel
 
 baseline = BPEKF()
 candidate = BPSKF(order=3)
-for frame in passing(seed=111, speed=0.4):
+for frame in parallel(seed=100):
     ekf_tracks = baseline.step(frame.detections)
     skf_tracks = candidate.step(frame.detections)
 print(candidate.diagnostics)
@@ -110,4 +111,6 @@ the BP reference and related work.
 
 The original filter is described by Kaito Iwasaki, Anthony Bloch, Taeyoung
 Lee and Maani Ghaffari in [The Score Kalman Filter](https://arxiv.org/abs/2605.16644v2).
-This repository tests a separate BP integration on synthetic Cartesian tracks.
+This repository tests an independent BP integration using
+[Bayesian Filter](https://github.com/BaiLiping/Bayesian_Filter/tree/f67b5e467a68a1a4e53833695c144d09e9533cf3).
+[Interactive tutorial](https://bailiping.com/score-kalman-filter/) · [MIT license](LICENSE)
