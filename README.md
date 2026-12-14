@@ -1,23 +1,56 @@
 # SKF-BP
 
-Two people start side by side, **1 m apart**, and walk in the same direction.
-Walker A moves at **1.30 m/s** and B at **1.32 m/s**. After 100 seconds
-B is 2 m ahead and still 1 m to the side. Can a Score Kalman filter (SKF)
-inside belief propagation keep their tracks distinct?
+Two people walk side by side, **1 metre apart**, at **1.30 and 1.32 m/s**.
+Over 100 seconds the faster walker gains 2 metres. How accurately can
+belief propagation with an extended Kalman filter (BP-EKF) or a Score
+Kalman filter (BP-SKF) locate each walker?
 
-[Replay](#replay-the-walk) · [Methods and limitations](experiment/README.md) ·
-[Summary CSV](experiment/summary.csv) · [Tracker](skf_bp/tracker.py) ·
-[Earlier head-on pass](experiment/passing/README.md)
+[Frame-by-frame data](experiment/localization.csv) · [Methods](experiment/README.md) ·
+[Replay](#replay-the-walk) · [Tracker](skf_bp/tracker.py)
 
-![Walk geometry and true versus estimated distance over 100 seconds](experiment/walk.png)
+## Localization error per frame
 
-## What happened?
+**The two filters localized the walkers about equally well.** Across 100
+paired trials, the 2D root mean square error (RMSE) was **0.8711 m for BP-EKF**
+and **0.8727 m for order-4 BP-SKF**. Both scores use the same 19,069
+matched walker positions from frames 5–100.
 
-In 100 paired trials, each filter received the same shuffled Cartesian detections
-for each seed, with missed observations and clutter. After five startup scans,
-**all four methods overestimated the distance between walkers**. On scans
-with both walkers matched, the estimated gap averaged about 1.99 m, while
-the true gap averaged 1.51 m.
+![Position RMSE for BP-EKF and order-4 BP-SKF at each frame of the parallel walk, with the signed difference in millimetres below](experiment/localization-bp-skf4.png)
+
+The top curves show the error at each frame, pooled across trials. The bottom
+bars show **BP-SKF minus BP-EKF**. Blue bars above zero favor BP-EKF. Orange
+bars below zero favor BP-SKF. The right panels expand the vertical scales
+from frame 10 onward. Frame 0 is blank because neither tracker reported a match.
+
+| RMSE on frames 5–100 | BP-EKF | BP-SKF order 4 |
+| --- | ---: | ---: |
+| Along the path | 0.6232 m | 0.6239 m |
+| Across the path | 0.6087 m | 0.6102 m |
+| **2D position** | **0.8711 m** | **0.8727 m** |
+
+The difference was **+1.55 mm**. The paired 95% interval spans −1.18 to
++4.49 mm, so neither method has a clear localization advantage. Both curves
+spike at frame 71. On seed 188, each tracker estimated walker B’s position
+about 7.6 m from the truth. That trial remains in the comparison.
+
+<details>
+<summary>Same walk with the order-3 score filter</summary>
+
+![Frame-by-frame BP-EKF and order-3 BP-SKF position errors on the same two-walker experiment](experiment/localization-bp-skf3.png)
+
+On 19,070 shared walker positions, both RMSEs rounded to 0.8712 m. The
+paired difference was −0.06 mm with a 95% interval of −1.73 to +1.58 mm.
+Each comparison uses the matches shared by that pair of filters.
+
+</details>
+
+## Why does the overall tracking score differ?
+
+Localization RMSE measures position error on matched walkers. GOSPA also
+charges for missed walkers and extra tracks. During frames 5–100, order 4
+had **108 misses and 122 false reports**, compared with **122 misses and
+148 false reports** for BP-EKF. That helps explain its lower GOSPA despite
+similar localization error.
 
 | Tracker | Mean GOSPA (m) | Mean absolute gap error (m) | IDs kept | Reversed | Unresolved |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -26,19 +59,20 @@ the true gap averaged 1.51 m.
 | BP-SKF order 3 | 1.325 | 0.689 | 39 | 50 | 11 |
 | BP-SKF order 4 | 1.298 | 0.687 | 48 | 47 | 5 |
 
-Lower GOSPA is better. It accounts for position errors, missed targets and
-false tracks. The ID columns compare dominant assignments on scans 5–14
-and 91–100. They count outcomes per trial. Temporary ID changes between the
-windows can go undetected.
+The ID columns compare dominant assignments on frames 5–14 and 91–100.
+A position match can be accurate even if the labels have reversed.
+All four trackers overestimated how far apart the walkers were. The estimated
+gap averaged about 1.99 m, while the true gap averaged 1.51 m on frames
+with two matches.
 
-The order-4 mean was 2.5 cm lower than BP-EKF. Its paired 95% interval
-for the difference ran from −6.4 to +0.2 cm, so an advantage is uncertain.
-The higher-order trackers retried invalid hit updates at order 2 in 8.1% of
-order-3 attempts and 25.4% of order-4 attempts. All variants retain the
-Gaussian BP association likelihood. See the [paired analysis](experiment/README.md)
-for how these choices affect interpretation.
+![True and estimated distance between the two walkers](experiment/walk.png)
 
-![Paired GOSPA differences and identity outcomes for the parallel walk](experiment/comparison.png)
+All methods use the same Gaussian association scoring rule. Invalid
+higher-order hit updates were retried at order 2 in 8.1% of order-3
+attempts and 25.4% of order-4 attempts. The comparisons describe these
+guarded implementations. See the [paired analysis](experiment/README.md),
+[localization summary](experiment/localization_summary.csv) and
+[GOSPA and identity figure](experiment/comparison.png).
 
 ## Replay the walk
 
@@ -69,7 +103,7 @@ python -m skf_bp.replay --seed 100 --scan 50 --output results/frame.png
 ## Reproduce the comparison
 
 The first command runs all four trackers. The second audits the results,
-computes paired bootstrap intervals and draws both figures. Start with
+computes paired bootstrap intervals and draws the comparison figures. Start with
 `--trials 2` for a short run.
 
 ```bash
@@ -87,9 +121,6 @@ cp experiment/trials.csv experiment/scans.csv.gz results/saved/
 python -m skf_bp.report results/saved --plot
 ```
 
-The original [head-on experiment](experiment/passing/README.md) is available
-with `--scenario passing` in both the replay and experiment commands.
-
 ## Use the trackers
 
 ```python
@@ -97,7 +128,7 @@ from skf_bp import BPEKF, BPSKF
 from skf_bp.scenario import parallel
 
 baseline = BPEKF()
-candidate = BPSKF(order=3)
+candidate = BPSKF(order=4)
 for frame in parallel(seed=100):
     ekf_tracks = baseline.step(frame.detections)
     skf_tracks = candidate.step(frame.detections)

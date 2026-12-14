@@ -378,3 +378,100 @@ def walk_profile(curves, path):
         size=10,
     )
     fig.savefig(path, dpi=160)
+
+
+def localization_plot(rows, stats, path):
+    """Two scales keep the startup transient from obscuring later frame differences."""
+    name = stats["filter"]
+    order, color = name[-1], METHODS[name][1]
+    fig = Figure(figsize=(13, 7.3), facecolor=FACECOLOR)
+    fig.text(0.064, 0.918, "Localization error by frame", fontsize=21, weight="bold", color=INK)
+    fig.text(
+        0.064,
+        0.862,
+        f"{stats['trials']} paired walks   /   Only walker positions matched by both trackers   /   Lower RMSE is better",
+        fontsize=11.2,
+        color=MUTED,
+    )
+    fig.legend(
+        handles=[
+            Line2D([], [], color=BLUE, linewidth=2, marker="o", ms=5, label="BP-EKF"),
+            Line2D(
+                [],
+                [],
+                color=color,
+                linewidth=2,
+                linestyle="--",
+                marker="o",
+                mfc="white",
+                ms=5,
+                label=f"BP-SKF order {order}",
+            ),
+        ],
+        ncols=2,
+        loc="center right",
+        bbox_to_anchor=(0.964, 0.935),
+        fontsize=12,
+        frameon=False,
+    )
+    time = np.array([r["frame"] for r in rows])
+    ekf = np.array([r["ekf_rmse_m"] for r in rows], float)
+    skf = np.array([r["skf_rmse_m"] for r in rows], float)
+    delta = (skf - ekf) * 1000
+    for start, end, left, width, title in [
+        (0, 9, 0.087, 0.208, "First 10 frames"),
+        (10, time[-1], 0.377, 0.58, "From frame 10  ·  expanded vertical scales"),
+    ]:
+        mask = (time >= start) & (time <= end)
+        ax = fig.add_axes((left, 0.473, width, 0.274))
+        diff = fig.add_axes((left, 0.202, width, 0.171), sharex=ax)
+        ax.set_title(title, loc="left", pad=14, fontsize=12.8, color=INK, weight="bold")
+        for panel in [ax, diff]:
+            axes_style(panel)
+            panel.grid(axis="x", visible=False)
+            panel.grid(axis="y", color=GRID, linewidth=0.9)
+            panel.yaxis.set_major_locator(MaxNLocator(nbins=4))
+            if start == 0:
+                panel.axvspan(-0.5, WARMUP - 0.5, color="#eef1f4", zorder=-1)
+        ax.set_xlim(start - 0.55, end + 0.55)
+        if start == 0:
+            diff.set_xticks(np.arange(10))
+            ax.set_ylabel("2D position RMSE (m)", labelpad=9, fontsize=10.6, color=INK)
+            diff.set_ylabel("Difference (mm)", labelpad=8, fontsize=10.6, color=INK)
+        else:
+            diff.xaxis.set_major_locator(MaxNLocator(nbins=10, integer=True))
+        ax.tick_params(labelbottom=False)
+        size = 5 if start == 0 else 3.3
+        ax.plot(time[mask], ekf[mask], color=BLUE, marker="o", lw=1.9, ms=size)
+        ax.plot(
+            time[mask],
+            skf[mask],
+            color=color,
+            ls="--",
+            marker="o",
+            mfc="white",
+            lw=1.4,
+            ms=size,
+        )
+        ax.margins(y=0.16)
+        diff.axhline(0, color=INK, lw=0.95)
+        diff.bar(
+            time[mask], delta[mask], width=0.72, color=np.where(delta[mask] > 0, BLUE, color)
+        )
+        diff.margins(y=0.17)
+        if not np.any(np.isfinite(ekf[mask])):
+            ax.text(
+                0.5, 0.5, "No shared matches", transform=ax.transAxes, ha="center", color=MUTED
+            )
+    fig.text(0.087, 0.404, "BP-SKF minus BP-EKF", size=11, weight="bold", color=INK)
+    fig.text(0.377, 0.404, "Above zero favors BP-EKF", size=10.8, color=BLUE, weight="bold")
+    fig.text(0.648, 0.404, "Below zero favors BP-SKF", size=10.8, color=color, weight="bold")
+    fig.text(0.52, 0.118, "Frame (1 second per frame)", size=10.8, ha="center", color=MUTED)
+    fig.text(
+        0.064,
+        0.045,
+        "Shading marks the first five frames. Gaps indicate no common matches. Each point uses one frame, with no smoothing.",
+        size=10.4,
+        color=MUTED,
+    )
+    fig.savefig(path, dpi=160)

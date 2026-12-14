@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from .experiment import FILTERS, HALF_WINDOW, WARMUP
+from .localization import localization
 
 LABELS = ("kept", "swapped", "changed", "unresolved")
 
@@ -251,6 +252,18 @@ def main():
             f"{s[metric + '_delta']:+.4f} [{s[metric + '_low']:+.4f}, {s[metric + '_high']:+.4f}] m       {counts}"
         )
     if walking:
+        positions, pairs = localization(args.folder / "scans.csv.gz")
+        write_table(args.folder / "localization.csv", positions)
+        write_table(args.folder / "localization_summary.csv", pairs)
+        print(f"Position RMSE on shared walker matches from frame {WARMUP}")
+        for pair in pairs:
+            if pair["matches"]:
+                print(
+                    f"{pair['speed']:g} m/s   BP-EKF {pair['ekf_rmse_m']:.4f} m   "
+                    f"{pair['filter']} {pair['skf_rmse_m']:.4f} m   "
+                    f"paired difference {pair['delta_mm']:+.2f} mm "
+                    f"[{pair['low_mm']:+.2f}, {pair['high_mm']:+.2f}]"
+                )
         print("Distance between walkers on scans with two matches after warm-up")
         for s in summary:
             if s["paired_scans"]:
@@ -259,11 +272,18 @@ def main():
                     f"estimated {s['mean_estimated_gap']:.3f} m   true {s['mean_true_gap']:.3f} m   MAE {s['separation_mae']:.3f} m"
                 )
     if args.plot:
-        from .plot import comparison, encounter, walk_profile
+        from .plot import comparison, encounter, localization_plot, walk_profile
 
         comparison(summary, args.folder / "comparison.png")
         if walking:
             walk_profile(curves, args.folder / "walk.png")
+            for pair in pairs:
+                name, speed = pair["filter"], pair["speed"]
+                if name == "bp-skf2":
+                    continue
+                rows = [r for r in positions if r["speed"] == speed and r["filter"] == name]
+                suffix = f"-{speed}" if len(pairs) > len(FILTERS) - 1 else ""
+                localization_plot(rows, pair, args.folder / f"localization-{name}{suffix}.png")
         else:
             encounter(blocks, args.folder / "scans.csv.gz", args.folder / "encounter.png")
 

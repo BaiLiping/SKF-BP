@@ -1,6 +1,6 @@
 # Parallel walk | Methods and results
 
-[Overview](../README.md) · [Scenario](../skf_bp/scenario.py) · [Tracker](../skf_bp/tracker.py) · [Analysis](../skf_bp/report.py) · [Earlier head-on pass](passing/README.md)
+[Overview](../README.md) · [Scenario](../skf_bp/scenario.py) · [Tracker](../skf_bp/tracker.py) · [Analysis](../skf_bp/report.py)
 
 ## Two walkers on parallel paths
 
@@ -43,11 +43,49 @@ Score Kalman filter to predict and update each possible assignment, then
 recombines the conditional moments, including the missed-detection branch.
 Orders 3 and 4 retain mixed central moments through degrees 4 and 6.
 All trackers use the Gaussian innovation density to score association edges.
-See the [shared update and moment formulas](passing/README.md#what-was-replaced).
+Each mixture component is recentered on the common mean before its moments are weighted. See the [state update](../skf_bp/tracker.py).
 
 The order-2 control matches BP-EKF on this Cartesian model. Their largest
 absolute per-scan GOSPA difference was 4.08 × 10⁻¹² m across 10,100 paired
 scans. No BP solve reached its iteration limit.
+
+## Localization error per frame
+
+![Per-frame position RMSE and signed differences for the two parallel walkers](localization-bp-skf4.png)
+
+We use the existing GOSPA assignments. A sample is a particular **seed,
+frame and true walker**. For each BP-EKF and BP-SKF pair, we include a sample
+only if both trackers have a match for that walker under the 10 m cutoff.
+The other walker can be unmatched. Track IDs may differ because this metric
+compares locations. Identity continuity is evaluated separately.
+
+If $C_t$ is the common set at frame $t$, each filter's error is
+
+$$
+\mathrm{RMSE}_t=\sqrt{\frac{1}{|C_t|}\sum_{(s,i)\in C_t}
+\left[(\hat x_{s,t,i}-x_{s,t,i})^2+(\hat y_{s,t,i}-y_{s,t,i})^2\right]}.
+$$
+
+Frame 0 has no matches and hence no RMSE. The plots show each frame
+without smoothing. For the walking summary we pool squared distances over
+frames 5–100 and take the square root once. Resampling paired seeds 10,000
+times with replacement preserves both walkers and the temporal dependence
+within each trial. Each resample recomputes both pooled RMSEs before
+subtracting BP-EKF from BP-SKF.
+
+| SKF order | Shared positions out of 19,200 | BP-EKF RMSE (m) | BP-SKF RMSE (m) | Difference (mm), paired 95% interval |
+| --- | ---: | ---: | ---: | ---: |
+| 2 | 19,078 | 0.8712 | 0.8712 | 0.00 [0.00, 0.00] |
+| 3 | 19,070 | 0.8712 | 0.8712 | −0.06 [−1.73, +1.58] |
+| 4 | 19,069 | 0.8711 | 0.8727 | +1.55 [−1.18, +4.49] |
+
+The BP-EKF column varies slightly because the common sample changes with
+each comparison. The `matched_rmse` field in `summary.csv` instead uses each
+filter's own matches over all 101 frames. Missing and false reports have
+their own GOSPA penalties. Over frames 5–100, BP-EKF had 122 misses and
+148 extra reports, versus 108 and 122 for order 4.
+
+[Per-frame values and match counts](localization.csv) · [Pooled and directional RMSE](localization_summary.csv) · [Order-3 figure](localization-bp-skf3.png)
 
 ## Tracking error
 
@@ -89,8 +127,7 @@ scans 5–100 and report coverage to show how many scans contribute.
 | BP-SKF 3 | 9,477 | 1.508 | 1.990 | 0.689 |
 | BP-SKF 4 | 9,494 | 1.507 | 1.995 | 0.687 |
 
-The original head-on test required at least 3 m between targets for an ID
-vote. No scan in this walk meets that requirement. Here we compare the
+We compare the
 ordered pair of track IDs assigned to A and B on scans 5–14 with the pair
 on the final ten scans, 91–100. Each window needs the same ordered pair
 on at least six scans with both walkers matched.
@@ -106,13 +143,14 @@ A reversal means the dominant early and late assignments were opposite.
 The two walkers stay close relative to the observation noise, so even the
 early match can be ambiguous. This metric can miss temporary changes and
 cannot prove that a particular physical identity was tracked correctly
-throughout. Different voting rules also preclude a direct comparison of
-these counts with the earlier head-on test.
+throughout.
 
 ## Numerical safeguards
 
-The [same checks](passing/README.md#numerical-safeguards) on the posterior
-covariance and moment matrix apply to both experiments. A failed
+A valid posterior requires a positive semidefinite covariance and a consistent
+moment matrix. The [tracker](../skf_bp/tracker.py) checks for a positive
+diagonal and rejects a minimum eigenvalue below −10⁻¹⁰ after scaling the
+moment matrix to unit diagonal. A failed
 higher-order hit is recomputed analytically at order 2 with the same BP
 weight. No trial is discarded. Every higher-order trial had at least one
 retry. The results describe guarded filters.
@@ -131,6 +169,8 @@ NumPy 2.4.6, SciPy 1.17.1 and Matplotlib 3.11.2 for the saved run.
   column is A’s speed. B’s speed is `speed + speed_difference`.
 - [Scan scores](scans.csv.gz) contains 40,400 rows with truth, matches and
   scores. Missing IDs use 0. Missing estimates and gaps use NaN.
+- [Per-frame localization](localization.csv) has one row per SKF order and frame.
+  [Paired RMSE](localization_summary.csv) includes axis-specific errors and intervals.
 - [Summary](summary.csv) contains the paired intervals and numerical checks.
   [Profile](profile.csv) gives per-scan means, matched-pair coverage and retries.
 - [Comparison](comparison.png) and [walk geometry](walk.png) are generated

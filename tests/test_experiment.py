@@ -4,6 +4,7 @@ from numpy.testing import assert_allclose
 
 from skf_bp import Model
 from skf_bp.experiment import FILTERS, identity, run_batch
+from skf_bp.localization import localization
 from skf_bp.report import profiles, read_trials, summarize
 from skf_bp.scenario import parallel, passing
 
@@ -111,6 +112,16 @@ def test_default_walk_report(tmp_path):
     summary = summarize(blocks)
     curves = profiles(tmp_path / "scans.csv.gz", blocks)
     assert_allclose(summary[1]["walking_delta"], 0, atol=1e-10)
+    frames, paired = localization(tmp_path / "scans.csv.gz")
+    assert len(frames) == 32 * (len(FILTERS) - 1)
+    assert_allclose(
+        next(r["delta_mm"] for r in paired if r["filter"] == "bp-skf2"), 0, atol=1e-7
+    )
+    for result in paired:
+        assert result["matches"] == sum(
+            r["matches"] for r in frames if r["filter"] == result["filter"] and r["frame"] >= 5
+        )
+
     for row in summary:
         assert row["scenario"] == "parallel" and "crossing" not in row
         path = [r for r in curves if r["filter"] == row["filter"]]
