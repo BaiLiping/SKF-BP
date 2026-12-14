@@ -1,0 +1,21 @@
+name: Test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -e ".[dev,plot]"
+      - run: ruff check . && ruff format --check .
+      - run: python -m pytest -q
+        env:
+          OPENBLAS_NUM_THREADS: "1"
+      - run: |
+          mkdir -p results
+          cp experiment/trials.csv experiment/scans.csv.gz results/
+          python -m skf_bp.report results --plot
